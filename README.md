@@ -1,6 +1,6 @@
 # ewaste-portal
 
-A two-sided e-waste collection and payout portal written in C11. Households schedule doorstep pickups and receive instant wallet payouts after approving the collector's weighed quote; collectors accept open jobs, weigh items on site, pay from their wallet, and complete handover.
+A two-sided e-waste collection and payout portal written in C. Households schedule doorstep pickups and receive instant wallet payouts after approving the collector's weighed quote; collectors accept open jobs, weigh items on site, pay from their wallet, and complete handover.
 
 ## Requirements
 
