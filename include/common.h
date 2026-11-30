@@ -12,12 +12,18 @@
 #define MAX_HEADERS         64
 #define MAX_CONCURRENT_CONNS 64
 
-#define MAX_OPEN_PICKUPS_PER_USER 5
-#define WITHDRAWAL_COOLDOWN_SEC   1800
-#define SESSION_TTL_SEC           86400
-#define VERIFY_CODE_TTL_SEC       900
-#define VERIFY_MAX_ATTEMPTS       5
-#define VERIFY_MAX_RESENDS        3
+#define MAX_OPEN_PICKUPS_PER_USER      5
+#define MAX_ACTIVE_JOBS_PER_COLLECTOR  5
+#define MAX_QUOTE_REJECTIONS           5
+#define WITHDRAWAL_COOLDOWN_SEC        1800
+#define MAX_WITHDRAWAL_PAISE           5000000
+#define SESSION_TTL_SEC                86400
+#define VERIFY_CODE_TTL_SEC            900
+#define VERIFY_MAX_ATTEMPTS            5
+#define VERIFY_MAX_RESENDS             3
+#define LOGIN_MAX_FAILED               5
+#define LOGIN_LOCKOUT_SEC              900
+#define AUDIT_LOG_MAX_ROWS             10000
 
 /* Service area bounds (India bounding box) */
 #define GEO_MIN_LAT 6.0

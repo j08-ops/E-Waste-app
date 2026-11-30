@@ -21,9 +21,19 @@ static int g_listen_fd = -1;
 static pthread_mutex_t g_conn_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_active_conns = 0;
 
+#define MAX_CONNS_PER_IP 8
+
+typedef struct {
+    char ip[64];
+    int  count;
+} ip_conn_t;
+
+static ip_conn_t g_ip_conns[MAX_CONCURRENT_CONNS];
+
 typedef struct {
     int         client_fd;
     char        client_ip[64];
+    int         tracked_per_ip;
     db_ctx_t   *db;
     const char *public_dir;
 } client_task_t;
@@ -77,7 +87,12 @@ static void send_http_raw(int fd, int code, const char *status_text,
 }
 
 void send_json(int fd, int status_code, const char *status_text, const char *json_body) {
-    size_t blen = json_body ? strlen(json_body) : 0;
+    if (!json_body) {
+        send_http_raw(fd, 500, "Internal Server Error", "application/json; charset=utf-8",
+                      NULL, "{\"error\":\"Internal error\"}", 26, 1);
+        return;
+    }
+    size_t blen = strlen(json_body);
     send_http_raw(fd, status_code, status_text, "application/json; charset=utf-8",
                   NULL, json_body, blen, 1);
 }
@@ -148,6 +163,33 @@ static const char *get_header(const http_req_t *req, const char *name) {
         }
     }
     return NULL;
+}
+
+static const char *get_last_header(const http_req_t *req, const char *name) {
+    const char *found = NULL;
+    for (size_t i = 0; i < req->header_count; i++) {
+        if (strcasecmp(req->headers[i].name, name) == 0) {
+            found = req->headers[i].value;
+        }
+    }
+    return found;
+}
+
+static int is_valid_header_name(const char *s) {
+    if (!s || !*s) return 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        unsigned char c = *p;
+        if (isalnum(c)) continue;
+        switch (c) {
+            case '!': case '#': case '$': case '%': case '&':
+            case '\'': case '*': case '+': case '-': case '.':
+            case '^': case '_': case '`': case '|': case '~':
+                continue;
+            default:
+                return 0;
+        }
+    }
+    return 1;
 }
 
 static void extract_cookie(const char *cookie_hdr, const char *name, char *out, size_t out_size) {
@@ -226,41 +268,56 @@ static int parse_http_request(int fd, http_req_t *req) {
     /* Parse headers */
     char *cur = line_end + 2;
     int cl_count = 0;
+    int ct_count = 0;
+    int cookie_count = 0;
+    int csrf_count = 0;
+    int xrip_count = 0;
     const char *cl = NULL;
-    while (cur < hdr_end && req->header_count < MAX_HEADERS) {
+    while (cur < hdr_end) {
         char *next = strstr(cur, "\r\n");
         if (!next || next == cur) break;
+        if (req->header_count >= MAX_HEADERS) return -6;
         *next = '\0';
         char *colon = strchr(cur, ':');
-        if (colon) {
-            *colon = '\0';
-            char *val = colon + 1;
-            while (*val == ' ' || *val == '\t') val++;
-            if (strlen(cur) >= sizeof(req->headers[0].name) ||
-                strlen(val) >= sizeof(req->headers[0].value)) {
-                return -4;
-            }
-            if (strcasecmp(cur, "Content-Length") == 0) {
-                cl_count++;
-                cl = req->headers[req->header_count].value;
-            }
-            if (strcasecmp(cur, "Transfer-Encoding") == 0) {
-                return -5;
-            }
-            safe_strncpy(req->headers[req->header_count].name, cur,
-                         sizeof(req->headers[req->header_count].name));
-            safe_strncpy(req->headers[req->header_count].value, val,
-                         sizeof(req->headers[req->header_count].value));
-            req->header_count++;
+        if (!colon) return -4;
+        *colon = '\0';
+        if (!is_valid_header_name(cur)) return -4;
+        char *val = colon + 1;
+        while (*val == ' ' || *val == '\t') val++;
+        if (strlen(cur) >= sizeof(req->headers[0].name) ||
+            strlen(val) >= sizeof(req->headers[0].value)) {
+            return -6;
         }
+        if (strcasecmp(cur, "Content-Length") == 0) {
+            cl_count++;
+            cl = req->headers[req->header_count].value;
+        } else if (strcasecmp(cur, "Transfer-Encoding") == 0) {
+            return -5;
+        } else if (strcasecmp(cur, "Content-Type") == 0) {
+            ct_count++;
+        } else if (strcasecmp(cur, "Cookie") == 0) {
+            cookie_count++;
+        } else if (strcasecmp(cur, "X-CSRF-Token") == 0) {
+            csrf_count++;
+        } else if (strcasecmp(cur, "X-Real-IP") == 0) {
+            xrip_count++;
+        }
+        safe_strncpy(req->headers[req->header_count].name, cur,
+                     sizeof(req->headers[req->header_count].name));
+        safe_strncpy(req->headers[req->header_count].value, val,
+                     sizeof(req->headers[req->header_count].value));
+        req->header_count++;
         cur = next + 2;
     }
 
-    if (cl_count > 1) return -4;
+    if (cl_count > 1 || ct_count > 1 || cookie_count > 1 || csrf_count > 1 || xrip_count > 1) {
+        return -4;
+    }
 
     /* Parse Content-Length */
     size_t content_len = 0;
     if (cl) {
+        if (!*cl) return -4;
         for (const char *p = cl; *p; p++) {
             if (!isdigit((unsigned char)*p)) return -4;
         }
@@ -281,6 +338,7 @@ static int parse_http_request(int fd, http_req_t *req) {
                 if (n < 0 && errno == EINTR) continue;
                 return -1;
             }
+            if (memchr(req->body + copied, '\0', (size_t)n) != NULL) return -4;
             copied += (size_t)n;
         }
         req->body[content_len] = '\0';
@@ -348,13 +406,18 @@ static void serve_static(int fd, const char *public_dir, const char *req_path) {
     }
 
     struct stat st;
-    if (lstat(full_path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > 2 * 1024 * 1024) {
+    if (lstat(full_path, &st) != 0 || !S_ISREG(st.st_mode)) {
         send_error(fd, 404, "Not Found", "File not found");
         return;
     }
 
     int f = open(real_file, O_RDONLY | O_NOFOLLOW);
     if (f < 0) {
+        send_error(fd, 404, "Not Found", "File not found");
+        return;
+    }
+    if (fstat(f, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > 2 * 1024 * 1024) {
+        close(f);
         send_error(fd, 404, "Not Found", "File not found");
         return;
     }
@@ -369,7 +432,11 @@ static void serve_static(int fd, const char *public_dir, const char *req_path) {
     size_t read_total = 0;
     while (read_total < sz) {
         ssize_t n = read(f, buf + read_total, sz - read_total);
-        if (n <= 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
         read_total += (size_t)n;
     }
     close(f);
@@ -574,14 +641,9 @@ static void apply_trusted_proxy_ip(http_req_t *req) {
     if (!trust || strcmp(trust, "1") != 0) return;
     if (strcmp(req->client_ip, "127.0.0.1") != 0 && strcmp(req->client_ip, "::1") != 0) return;
 
-    const char *xrip = get_header(req, "X-Real-IP");
-    if (xrip && is_valid_ip_chars(xrip)) {
-        safe_strncpy(req->client_ip, xrip, sizeof(req->client_ip));
-        return;
-    }
-    const char *xff = get_header(req, "X-Forwarded-For");
+    /* Prefer rightmost X-Forwarded-For hop appended by the immediate reverse proxy */
+    const char *xff = get_last_header(req, "X-Forwarded-For");
     if (xff && *xff) {
-        /* Read rightmost hop appended by the trusted proxy to prevent client spoofing */
         const char *end = xff + strlen(xff);
         while (end > xff && (isspace((unsigned char)end[-1]) || end[-1] == ',')) end--;
         const char *start = end;
@@ -595,14 +657,82 @@ static void apply_trusted_proxy_ip(http_req_t *req) {
             last[len] = '\0';
             if (is_valid_ip_chars(last)) {
                 safe_strncpy(req->client_ip, last, sizeof(req->client_ip));
+                return;
             }
         }
     }
+
+    const char *xrip = get_header(req, "X-Real-IP");
+    if (xrip && is_valid_ip_chars(xrip)) {
+        safe_strncpy(req->client_ip, xrip, sizeof(req->client_ip));
+    }
+}
+
+static int acquire_conn_slot(const char *peer_ip, int track_per_ip) {
+    pthread_mutex_lock(&g_conn_lock);
+    if (g_active_conns >= MAX_CONCURRENT_CONNS) {
+        pthread_mutex_unlock(&g_conn_lock);
+        return 0;
+    }
+    if (track_per_ip) {
+        int found_idx = -1;
+        int empty_idx = -1;
+        for (int i = 0; i < MAX_CONCURRENT_CONNS; i++) {
+            if (g_ip_conns[i].count > 0 && strcmp(g_ip_conns[i].ip, peer_ip) == 0) {
+                found_idx = i;
+                break;
+            }
+            if (g_ip_conns[i].count == 0 && empty_idx < 0) {
+                empty_idx = i;
+            }
+        }
+        if (found_idx >= 0) {
+            if (g_ip_conns[found_idx].count >= MAX_CONNS_PER_IP) {
+                pthread_mutex_unlock(&g_conn_lock);
+                return 0;
+            }
+            g_ip_conns[found_idx].count++;
+        } else if (empty_idx >= 0) {
+            safe_strncpy(g_ip_conns[empty_idx].ip, peer_ip, sizeof(g_ip_conns[empty_idx].ip));
+            g_ip_conns[empty_idx].count = 1;
+        }
+    }
+    g_active_conns++;
+    pthread_mutex_unlock(&g_conn_lock);
+    return 1;
+}
+
+static void release_conn_slot(const char *peer_ip, int track_per_ip) {
+    pthread_mutex_lock(&g_conn_lock);
+    if (track_per_ip) {
+        for (int i = 0; i < MAX_CONCURRENT_CONNS; i++) {
+            if (g_ip_conns[i].count > 0 && strcmp(g_ip_conns[i].ip, peer_ip) == 0) {
+                g_ip_conns[i].count--;
+                if (g_ip_conns[i].count == 0) g_ip_conns[i].ip[0] = '\0';
+                break;
+            }
+        }
+    }
+    g_active_conns--;
+    pthread_mutex_unlock(&g_conn_lock);
+}
+
+static void send_503_nonblocking(int fd) {
+    static const char resp[] =
+        "HTTP/1.1 503 Service Unavailable\r\n"
+        "Content-Type: application/json; charset=utf-8\r\n"
+        "Content-Length: 26\r\n"
+        "Connection: close\r\n\r\n"
+        "{\"error\":\"Server busy\"}";
+    (void)send(fd, resp, sizeof(resp) - 1, MSG_NOSIGNAL | MSG_DONTWAIT);
 }
 
 static void *handle_client(void *arg) {
     client_task_t *task = (client_task_t *)arg;
     int fd = task->client_fd;
+    char peer_ip[64];
+    safe_strncpy(peer_ip, task->client_ip, sizeof(peer_ip));
+    int tracked_per_ip = task->tracked_per_ip;
 
     struct timeval tv = { .tv_sec = 4, .tv_usec = 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -610,7 +740,7 @@ static void *handle_client(void *arg) {
 
     http_req_t req;
     memset(&req, 0, sizeof(req));
-    safe_strncpy(req.client_ip, task->client_ip, sizeof(req.client_ip));
+    safe_strncpy(req.client_ip, peer_ip, sizeof(req.client_ip));
 
     int prc = parse_http_request(fd, &req);
     if (prc == -2) {
@@ -621,6 +751,8 @@ static void *handle_client(void *arg) {
         send_error(fd, 400, "Bad Request", "Malformed HTTP headers");
     } else if (prc == -5) {
         send_error(fd, 501, "Not Implemented", "Transfer-Encoding not supported");
+    } else if (prc == -6) {
+        send_error(fd, 431, "Request Header Fields Too Large", "Too many or oversized headers");
     } else if (prc == 0) {
         apply_trusted_proxy_ip(&req);
         if (strncmp(req.path, "/api/", 5) == 0) {
@@ -636,9 +768,7 @@ static void *handle_client(void *arg) {
     close(fd);
     free(task);
 
-    pthread_mutex_lock(&g_conn_lock);
-    g_active_conns--;
-    pthread_mutex_unlock(&g_conn_lock);
+    release_conn_slot(peer_ip, tracked_per_ip);
     return NULL;
 }
 
@@ -689,28 +819,31 @@ int server_start(const char *host, int port, db_ctx_t *db, const char *public_di
             break;
         }
 
-        pthread_mutex_lock(&g_conn_lock);
-        if (g_active_conns >= MAX_CONCURRENT_CONNS) {
-            pthread_mutex_unlock(&g_conn_lock);
-            send_error(client_fd, 503, "Service Unavailable", "Server busy");
+        char peer_ip[64] = {0};
+        inet_ntop(AF_INET, &cli_addr.sin_addr, peer_ip, sizeof(peer_ip));
+
+        const char *trust_env = getenv("EWASTE_TRUST_PROXY");
+        int is_trusted_loopback = (trust_env && strcmp(trust_env, "1") == 0 &&
+                                   (strcmp(peer_ip, "127.0.0.1") == 0 || strcmp(peer_ip, "::1") == 0));
+        int track_per_ip = !is_trusted_loopback;
+
+        if (!acquire_conn_slot(peer_ip, track_per_ip)) {
+            send_503_nonblocking(client_fd);
             close(client_fd);
             continue;
         }
-        g_active_conns++;
-        pthread_mutex_unlock(&g_conn_lock);
 
         client_task_t *task = calloc(1, sizeof(*task));
         if (!task) {
             close(client_fd);
-            pthread_mutex_lock(&g_conn_lock);
-            g_active_conns--;
-            pthread_mutex_unlock(&g_conn_lock);
+            release_conn_slot(peer_ip, track_per_ip);
             continue;
         }
         task->client_fd = client_fd;
         task->db = db;
         task->public_dir = public_dir;
-        inet_ntop(AF_INET, &cli_addr.sin_addr, task->client_ip, sizeof(task->client_ip));
+        task->tracked_per_ip = track_per_ip;
+        safe_strncpy(task->client_ip, peer_ip, sizeof(task->client_ip));
 
         pthread_t tid;
         pthread_attr_t attr;
@@ -720,9 +853,7 @@ int server_start(const char *host, int port, db_ctx_t *db, const char *public_di
             pthread_attr_destroy(&attr);
             close(client_fd);
             free(task);
-            pthread_mutex_lock(&g_conn_lock);
-            g_active_conns--;
-            pthread_mutex_unlock(&g_conn_lock);
+            release_conn_slot(peer_ip, track_per_ip);
             continue;
         }
         pthread_attr_destroy(&attr);

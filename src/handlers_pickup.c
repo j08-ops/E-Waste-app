@@ -87,12 +87,18 @@ void handle_create_pickup(int fd, db_ctx_t *db, const http_req_t *req) {
     double lat = 0.0;
     double lon = 0.0;
 
-    if (!category || !address || strlen(address) < 5 || strlen(address) > 240) {
+    size_t addr_nonspace = 0;
+    if (address) {
+        for (const char *p = address; *p; p++) {
+            if (*p != ' ' && *p != '\t') addr_nonspace++;
+        }
+    }
+    if (!category || !address || strlen(address) < 5 || strlen(address) > 240 || addr_nonspace < 5) {
         json_free(body);
         send_error(fd, 400, "Bad Request", "Valid category and pickup_address (5-240 chars) required");
         return;
     }
-    if (!json_obj_get_double(body, "estimated_weight_kg", &est_kg) || est_kg <= 0.0 || est_kg > 500.0) {
+    if (!json_obj_get_double(body, "estimated_weight_kg", &est_kg) || est_kg < 0.1 || est_kg > 500.0) {
         json_free(body);
         send_error(fd, 400, "Bad Request", "Estimated weight must be between 0.1 and 500 kg");
         return;
@@ -184,6 +190,11 @@ void handle_create_pickup(int fd, db_ctx_t *db, const http_req_t *req) {
     strbuf_t sb;
     sb_init(&sb, 128);
     sb_appendf(&sb, "{\"id\":%" PRId64 ",\"status\":\"requested\"}", new_id);
+    if (sb.oom) {
+        sb_free(&sb);
+        send_error(fd, 500, "Internal Server Error", "OOM");
+        return;
+    }
     send_json(fd, 201, "Created", sb.data);
     sb_free(&sb);
 }
@@ -236,6 +247,11 @@ void handle_list_pickups(int fd, db_ctx_t *db, const http_req_t *req) {
     pthread_mutex_unlock(&db->lock);
 
     sb_append_str(&sb, "]}");
+    if (sb.oom) {
+        sb_free(&sb);
+        send_error(fd, 500, "Internal Server Error", "OOM");
+        return;
+    }
     send_json(fd, 200, "OK", sb.data);
     sb_free(&sb);
 }
@@ -251,26 +267,48 @@ void handle_accept_pickup(int fd, db_ctx_t *db, const http_req_t *req, int64_t p
     }
 
     int changed = 0;
+    int cap_hit = 0;
     pthread_mutex_lock(&db->lock);
-    sqlite3_stmt *stmt = NULL;
-    const char *sql =
-        "UPDATE pickup_requests SET collector_id = ?, status = 'accepted', updated_at = ? "
-        "WHERE id = ? AND status = 'requested' AND collector_id IS NULL";
-    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) == SQLITE_OK) {
-        sqlite3_bind_int64(stmt, 1, req->user.user_id);
-        sqlite3_bind_int64(stmt, 2, now_epoch());
-        sqlite3_bind_int64(stmt, 3, pickup_id);
-        if (sqlite3_step(stmt) == SQLITE_DONE) {
-            changed = sqlite3_changes(db->conn);
-        }
-        sqlite3_finalize(stmt);
+
+    int active_jobs = 0;
+    sqlite3_stmt *cstmt = NULL;
+    if (sqlite3_prepare_v2(
+            db->conn,
+            "SELECT COUNT(*) FROM pickup_requests "
+            "WHERE collector_id = ? AND status IN ('accepted','arrived','quoted')",
+            -1, &cstmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(cstmt, 1, req->user.user_id);
+        if (sqlite3_step(cstmt) == SQLITE_ROW) active_jobs = sqlite3_column_int(cstmt, 0);
+        sqlite3_finalize(cstmt);
     }
-    if (changed == 1) {
-        db_audit(db, 1, req->user.user_id, "accept_pickup", "pickup",
-                 pickup_id, "requested", "accepted", req->client_ip);
+
+    if (active_jobs >= MAX_ACTIVE_JOBS_PER_COLLECTOR) {
+        cap_hit = 1;
+    } else {
+        sqlite3_stmt *stmt = NULL;
+        const char *sql =
+            "UPDATE pickup_requests SET collector_id = ?, status = 'accepted', updated_at = ? "
+            "WHERE id = ? AND status = 'requested' AND collector_id IS NULL";
+        if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(stmt, 1, req->user.user_id);
+            sqlite3_bind_int64(stmt, 2, now_epoch());
+            sqlite3_bind_int64(stmt, 3, pickup_id);
+            if (sqlite3_step(stmt) == SQLITE_DONE) {
+                changed = sqlite3_changes(db->conn);
+            }
+            sqlite3_finalize(stmt);
+        }
+        if (changed == 1) {
+            db_audit(db, 1, req->user.user_id, "accept_pickup", "pickup",
+                     pickup_id, "requested", "accepted", req->client_ip);
+        }
     }
     pthread_mutex_unlock(&db->lock);
 
+    if (cap_hit) {
+        send_error(fd, 429, "Too Many Requests", "Maximum 5 active accepted jobs allowed per collector");
+        return;
+    }
     if (changed != 1) {
         send_error(fd, 409, "Conflict", "Pickup is no longer available to accept");
         return;
@@ -317,6 +355,10 @@ void handle_arrive_pickup(int fd, db_ctx_t *db, const http_req_t *req, int64_t p
 }
 
 void handle_cancel_pickup(int fd, db_ctx_t *db, const http_req_t *req, int64_t pickup_id) {
+    if (!req->user.verified) {
+        send_error(fd, 403, "Forbidden", "Account must be verified");
+        return;
+    }
     int changed = 0;
     const char *new_status = "cancelled";
 
@@ -403,6 +445,10 @@ void handle_complete_pickup(int fd, db_ctx_t *db, const http_req_t *req, int64_t
 void handle_rate_pickup(int fd, db_ctx_t *db, const http_req_t *req, int64_t pickup_id) {
     if (strcmp(req->user.role, "user") != 0) {
         send_error(fd, 403, "Forbidden", "Household user required");
+        return;
+    }
+    if (!req->user.verified) {
+        send_error(fd, 403, "Forbidden", "Account must be verified");
         return;
     }
 

@@ -54,11 +54,14 @@ static const char *SCHEMA_SQL =
     "  address TEXT NOT NULL DEFAULT '',"
     "  service_area TEXT NOT NULL DEFAULT '',"
     "  verified INTEGER NOT NULL DEFAULT 0,"
+    "  suspended INTEGER NOT NULL DEFAULT 0,"
     "  verify_code_hash TEXT NOT NULL DEFAULT '',"
     "  verify_expires_at INTEGER NOT NULL DEFAULT 0,"
     "  verify_attempts INTEGER NOT NULL DEFAULT 0,"
     "  verify_resend_count INTEGER NOT NULL DEFAULT 0,"
     "  verify_resend_window INTEGER NOT NULL DEFAULT 0,"
+    "  failed_login_attempts INTEGER NOT NULL DEFAULT 0,"
+    "  login_locked_until INTEGER NOT NULL DEFAULT 0,"
     "  rating REAL NOT NULL DEFAULT 5.0,"
     "  rating_count INTEGER NOT NULL DEFAULT 0,"
     "  created_at INTEGER NOT NULL"
@@ -91,6 +94,7 @@ static const char *SCHEMA_SQL =
     "  pickup_lon REAL NOT NULL,"
     "  notes TEXT NOT NULL DEFAULT '',"
     "  status TEXT NOT NULL CHECK(status IN ('requested','accepted','arrived','quoted','paid','completed','cancelled')),"
+    "  quote_rejections INTEGER NOT NULL DEFAULT 0,"
     "  collector_rating INTEGER DEFAULT NULL,"
     "  created_at INTEGER NOT NULL,"
     "  updated_at INTEGER NOT NULL"
@@ -101,6 +105,7 @@ static const char *SCHEMA_SQL =
     "CREATE TABLE IF NOT EXISTS wallets ("
     "  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,"
     "  balance_paise INTEGER NOT NULL DEFAULT 0 CHECK(balance_paise >= 0),"
+    "  reserved_paise INTEGER NOT NULL DEFAULT 0 CHECK(reserved_paise >= 0),"
     "  hold_until INTEGER NOT NULL DEFAULT 0,"
     "  updated_at INTEGER NOT NULL"
     ");"
@@ -202,10 +207,12 @@ static int seed_default_admin(db_ctx_t *db) {
     return 0;
 }
 
-static int ensure_user_column(sqlite3 *conn, const char *col_name, const char *alter_sql) {
+static int ensure_table_column(sqlite3 *conn, const char *table, const char *col_name, const char *alter_sql) {
+    char pragma_sql[128];
+    snprintf(pragma_sql, sizeof(pragma_sql), "PRAGMA table_info(%s)", table);
     sqlite3_stmt *stmt = NULL;
     int exists = 0;
-    if (sqlite3_prepare_v2(conn, "PRAGMA table_info(users)", -1, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(conn, pragma_sql, -1, &stmt, NULL) != SQLITE_OK) {
         return -1;
     }
     while (sqlite3_step(stmt) == SQLITE_ROW) {
@@ -220,7 +227,7 @@ static int ensure_user_column(sqlite3 *conn, const char *col_name, const char *a
 
     char *err = NULL;
     if (sqlite3_exec(conn, alter_sql, NULL, NULL, &err) != SQLITE_OK) {
-        fprintf(stderr, "Migration error (%s): %s\n", col_name, err ? err : "unknown");
+        fprintf(stderr, "Migration error (%s.%s): %s\n", table, col_name, err ? err : "unknown");
         sqlite3_free(err);
         return -1;
     }
@@ -237,14 +244,24 @@ int db_init_schema(db_ctx_t *db) {
         pthread_mutex_unlock(&db->lock);
         return -1;
     }
-    if (ensure_user_column(db->conn, "verify_expires_at",
-                           "ALTER TABLE users ADD COLUMN verify_expires_at INTEGER NOT NULL DEFAULT 0") != 0 ||
-        ensure_user_column(db->conn, "verify_attempts",
-                           "ALTER TABLE users ADD COLUMN verify_attempts INTEGER NOT NULL DEFAULT 0") != 0 ||
-        ensure_user_column(db->conn, "verify_resend_count",
-                           "ALTER TABLE users ADD COLUMN verify_resend_count INTEGER NOT NULL DEFAULT 0") != 0 ||
-        ensure_user_column(db->conn, "verify_resend_window",
-                           "ALTER TABLE users ADD COLUMN verify_resend_window INTEGER NOT NULL DEFAULT 0") != 0) {
+    if (ensure_table_column(db->conn, "users", "verify_expires_at",
+                            "ALTER TABLE users ADD COLUMN verify_expires_at INTEGER NOT NULL DEFAULT 0") != 0 ||
+        ensure_table_column(db->conn, "users", "verify_attempts",
+                            "ALTER TABLE users ADD COLUMN verify_attempts INTEGER NOT NULL DEFAULT 0") != 0 ||
+        ensure_table_column(db->conn, "users", "verify_resend_count",
+                            "ALTER TABLE users ADD COLUMN verify_resend_count INTEGER NOT NULL DEFAULT 0") != 0 ||
+        ensure_table_column(db->conn, "users", "verify_resend_window",
+                            "ALTER TABLE users ADD COLUMN verify_resend_window INTEGER NOT NULL DEFAULT 0") != 0 ||
+        ensure_table_column(db->conn, "users", "suspended",
+                            "ALTER TABLE users ADD COLUMN suspended INTEGER NOT NULL DEFAULT 0") != 0 ||
+        ensure_table_column(db->conn, "users", "failed_login_attempts",
+                            "ALTER TABLE users ADD COLUMN failed_login_attempts INTEGER NOT NULL DEFAULT 0") != 0 ||
+        ensure_table_column(db->conn, "users", "login_locked_until",
+                            "ALTER TABLE users ADD COLUMN login_locked_until INTEGER NOT NULL DEFAULT 0") != 0 ||
+        ensure_table_column(db->conn, "pickup_requests", "quote_rejections",
+                            "ALTER TABLE pickup_requests ADD COLUMN quote_rejections INTEGER NOT NULL DEFAULT 0") != 0 ||
+        ensure_table_column(db->conn, "wallets", "reserved_paise",
+                            "ALTER TABLE wallets ADD COLUMN reserved_paise INTEGER NOT NULL DEFAULT 0") != 0) {
         pthread_mutex_unlock(&db->lock);
         return -1;
     }
@@ -272,6 +289,7 @@ int db_init_schema(db_ctx_t *db) {
 void db_audit(db_ctx_t *db, int lock_held, int64_t user_id,
               const char *action, const char *entity_type, int64_t entity_id,
               const char *from_status, const char *to_status, const char *ip) {
+    static unsigned int audit_writes = 0;
     if (!lock_held) pthread_mutex_lock(&db->lock);
 
     sqlite3_stmt *stmt = NULL;
@@ -291,6 +309,18 @@ void db_audit(db_ctx_t *db, int lock_held, int64_t user_id,
         sqlite3_bind_int64(stmt, 8, now_epoch());
         sqlite3_step(stmt);
         sqlite3_finalize(stmt);
+    }
+
+    if ((++audit_writes % 200U) == 0U) {
+        sqlite3_stmt *pstmt = NULL;
+        const char *psql =
+            "DELETE FROM audit_log WHERE id <= "
+            "(SELECT id FROM audit_log ORDER BY id DESC LIMIT 1 OFFSET ?)";
+        if (sqlite3_prepare_v2(db->conn, psql, -1, &pstmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_int(pstmt, 1, AUDIT_LOG_MAX_ROWS);
+            sqlite3_step(pstmt);
+            sqlite3_finalize(pstmt);
+        }
     }
 
     if (!lock_held) pthread_mutex_unlock(&db->lock);

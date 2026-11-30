@@ -120,10 +120,10 @@ int auth_lookup_session(db_ctx_t *db, const char *raw_token, auth_user_t *out_us
     sqlite3_stmt *stmt = NULL;
     const char *sql =
         "SELECT u.id, u.name, u.email, u.phone, u.role, u.address, u.service_area, "
-        "       u.verified, u.rating, s.csrf_token "
+        "       u.verified, u.suspended, u.rating, s.csrf_token "
         "FROM sessions s "
         "JOIN users u ON u.id = s.user_id "
-        "WHERE s.token_hash = ? AND s.expires_at > ?";
+        "WHERE s.token_hash = ? AND s.expires_at > ? AND u.suspended = 0";
 
     if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) == SQLITE_OK) {
         sqlite3_bind_text(stmt, 1, token_hash, -1, SQLITE_STATIC);
@@ -139,8 +139,9 @@ int auth_lookup_session(db_ctx_t *db, const char *raw_token, auth_user_t *out_us
             safe_strncpy(out_user->address, (const char *)sqlite3_column_text(stmt, 5), sizeof(out_user->address));
             safe_strncpy(out_user->service_area, (const char *)sqlite3_column_text(stmt, 6), sizeof(out_user->service_area));
             out_user->verified = sqlite3_column_int(stmt, 7);
-            out_user->rating = sqlite3_column_double(stmt, 8);
-            safe_strncpy(out_user->csrf_token, (const char *)sqlite3_column_text(stmt, 9), sizeof(out_user->csrf_token));
+            out_user->suspended = sqlite3_column_int(stmt, 8);
+            out_user->rating = sqlite3_column_double(stmt, 9);
+            safe_strncpy(out_user->csrf_token, (const char *)sqlite3_column_text(stmt, 10), sizeof(out_user->csrf_token));
             found = 1;
         }
         sqlite3_finalize(stmt);

@@ -197,9 +197,15 @@ LOGIN2=$(curl -sf -c "$USER_COOKIES2" -X POST "$BASE/api/login" \
 U_CSRF2=$(printf '%s' "$LOGIN2" | json_get "['csrf_token']")
 echo "PASS: Mixed-case email login succeeded"
 
-curl -sf -b "$USER_COOKIES2" -X POST "$BASE/api/password" \
+PW_RES=$(curl -sf -b "$USER_COOKIES2" -X POST "$BASE/api/password" \
     -H "Content-Type: application/json" -H "X-CSRF-Token: $U_CSRF2" \
-    -d '{"current_password":"Password123","new_password":"NewPassword456"}' >/dev/null
+    -d '{"current_password":"Password123","new_password":"NewPassword456"}')
+U_CSRF2_NEW=$(printf '%s' "$PW_RES" | json_get "['csrf_token']")
+if [[ -z "$U_CSRF2_NEW" || "$U_CSRF2_NEW" == "$U_CSRF2" ]]; then
+    echo "FAIL: Password change should rotate CSRF token"
+    exit 1
+fi
+echo "PASS: Password change rotated session and CSRF token"
 HTTP_REVOKED=$(curl -s -o /dev/null -w "%{http_code}" -b "$USER_COOKIES" "$BASE/api/me")
 assert_eq "$HTTP_REVOKED" "401" "Old session revoked after password change"
 rm -f "$USER_COOKIES2"
@@ -240,6 +246,94 @@ curl -sf -b "$ADMIN_COOKIES" -X POST "$BASE/api/admin/users/$COL_ID/verify" \
 HTTP_SUSP=$(curl -s -o /dev/null -w "%{http_code}" -b "$COL_COOKIES" "$BASE/api/me")
 assert_eq "$HTTP_SUSP" "401" "Suspending collector revokes active session"
 
+HTTP_SUSP_LOGIN=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/api/login" \
+    -H "Content-Type: application/json" \
+    -d '{"email":"vikram@test.com","password":"Password123","role":"collector"}')
+assert_eq "$HTTP_SUSP_LOGIN" "403" "Suspended user blocked from logging in (cannot self-reverify)"
+
+HTTP_ADM_SELF=$(curl -s -o /dev/null -w "%{http_code}" -b "$ADMIN_COOKIES" -X POST "$BASE/api/admin/users/1/verify" \
+    -H "Content-Type: application/json" -H "X-CSRF-Token: $A_CSRF" \
+    -d '{"verified":false}')
+assert_eq "$HTTP_ADM_SELF" "403" "Admin account cannot be suspended via verify endpoint"
+
+# Restore collector before prod topup test
+curl -sf -b "$ADMIN_COOKIES" -X POST "$BASE/api/admin/users/$COL_ID/verify" \
+    -H "Content-Type: application/json" -H "X-CSRF-Token: $A_CSRF" \
+    -d '{"verified":true}' >/dev/null
+
+echo "8b. Quote escrow, header parser hardening, and per-account login lockout"
+# Re-login user with new password and create pickup for escrow test
+USER_ESCROW="/tmp/ewaste_escrow_u_$$.txt"
+LOGIN_E=$(curl -sf -c "$USER_ESCROW" -X POST "$BASE/api/login" \
+    -H "Content-Type: application/json" \
+    -d '{"email":"raj@test.com","password":"NewPassword456","role":"user"}')
+U_CSRF_E=$(printf '%s' "$LOGIN_E" | json_get "['csrf_token']")
+PID2=$(curl -sf -b "$USER_ESCROW" -X POST "$BASE/api/pickups" \
+    -H "Content-Type: application/json" -H "X-CSRF-Token: $U_CSRF_E" \
+    -d '{"category":"Laptop/PC","estimated_weight_kg":4.0,"pickup_address":"Rohini Sec 18, Delhi","pickup_lat":28.73,"pickup_lon":77.13}' | json_get "['id']")
+
+curl -sf -c "$COL_COOKIES" -X POST "$BASE/api/login" \
+    -H "Content-Type: application/json" \
+    -d '{"email":"vikram@test.com","password":"Password123","role":"collector"}' >/dev/null
+C_CSRF_E=$(curl -sf -b "$COL_COOKIES" "$BASE/api/me" | json_get "['csrf_token']")
+curl -sf -b "$COL_COOKIES" -X POST "$BASE/api/pickups/$PID2/accept" \
+    -H "Content-Type: application/json" -H "X-CSRF-Token: $C_CSRF_E" -d '{}' >/dev/null
+curl -sf -b "$COL_COOKIES" -X POST "$BASE/api/pickups/$PID2/arrive" \
+    -H "Content-Type: application/json" -H "X-CSRF-Token: $C_CSRF_E" -d '{}' >/dev/null
+# Collector balance is 120000; quote 100000 -> leaves only 20000 unreserved
+curl -sf -b "$COL_COOKIES" -X POST "$BASE/api/pickups/$PID2/quote" \
+    -H "Content-Type: application/json" -H "X-CSRF-Token: $C_CSRF_E" \
+    -d '{"actual_weight_kg":4.0}' >/dev/null
+HTTP_DRAIN=$(curl -s -o /dev/null -w "%{http_code}" -b "$COL_COOKIES" -X POST "$BASE/api/wallet/withdraw" \
+    -H "Content-Type: application/json" -H "X-CSRF-Token: $C_CSRF_E" \
+    -d '{"amount_paise":50000,"destination":"vikram@upi"}')
+assert_eq "$HTTP_DRAIN" "400" "Post-quote withdrawal of reserved balance blocked"
+
+curl -sf -b "$USER_ESCROW" -X POST "$BASE/api/pickups/$PID2/reject" \
+    -H "Content-Type: application/json" -H "X-CSRF-Token: $U_CSRF_E" -d '{}' >/dev/null
+curl -sf -b "$COL_COOKIES" -X POST "$BASE/api/pickups/$PID2/cancel" \
+    -H "Content-Type: application/json" -H "X-CSRF-Token: $C_CSRF_E" -d '{}' >/dev/null
+curl -sf -b "$USER_ESCROW" -X POST "$BASE/api/pickups/$PID2/cancel" \
+    -H "Content-Type: application/json" -H "X-CSRF-Token: $U_CSRF_E" -d '{}' >/dev/null
+rm -f "$USER_ESCROW"
+echo "PASS: Quote reservation released cleanly on reject"
+
+# Parser hardening checks via Python raw socket
+PARSER_RES=$(python3 - "$PORT" <<'PY'
+import socket, sys
+port = int(sys.argv[1])
+def send_raw(payload):
+    with socket.create_connection(("127.0.0.1", port), timeout=3) as s:
+        s.sendall(payload)
+        data = b""
+        while True:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        return data.split(b"\r\n", 1)[0].decode("latin1")
+
+r1 = send_raw(b"POST /api/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length:\r\n\r\n")
+r2 = send_raw(b"POST /api/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length : 2\r\n\r\n{}")
+hdrs = "".join(f"X-Pad-{i}: val\r\n" for i in range(66)).encode()
+r3 = send_raw(b"GET /api/health HTTP/1.1\r\nHost: localhost\r\n" + hdrs + b"\r\n")
+print(f"{r1.split()[1]}|{r2.split()[1]}|{r3.split()[1]}")
+PY
+)
+assert_eq "$PARSER_RES" "400|400|431" "HTTP parser rejects empty Content-Length, space-before-colon, and >64 headers"
+
+# Per-account login lockout check
+for i in 1 2 3 4 5; do
+    HTTP_LF=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/api/login" \
+        -H "Content-Type: application/json" \
+        -d '{"email":"resend@test.com","password":"WrongPassword1","role":"user"}')
+    assert_eq "$HTTP_LF" "401" "Failed login attempt $i returns 401"
+done
+HTTP_LLOCK=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/api/login" \
+    -H "Content-Type: application/json" \
+    -d '{"email":"resend@test.com","password":"Password123","role":"user"}')
+assert_eq "$HTTP_LLOCK" "429" "Account locked with 429 after 5 failed logins"
+
 echo "9. Production mode topup block & trusted proxy IP checks"
 kill "$SRV_PID" 2>/dev/null || true
 wait "$SRV_PID" 2>/dev/null || true
@@ -264,10 +358,10 @@ HTTP_PRODTOP=$(curl -s -o /dev/null -w "%{http_code}" -b "$COL_COOKIES" -X POST 
 assert_eq "$HTTP_PRODTOP" "403" "Collector self-topup blocked when EWASTE_PROD=1"
 
 curl -sf -X POST "$BASE/api/login" \
-    -H "Content-Type: application/json" -H "X-Forwarded-For: 1.2.3.4, 203.0.113.55" \
+    -H "Content-Type: application/json" -H "X-Real-IP: 198.51.100.99" -H "X-Forwarded-For: 1.2.3.4, 203.0.113.55" \
     -d '{"email":"admin@ewaste.local","password":"TestAdmin#99","role":"admin"}' >/dev/null
 LOG_IP=$(curl -sf -b "$ADMIN_COOKIES" "$BASE/api/admin/audit" | json_get "['audit'][0]['ip']")
-assert_eq "$LOG_IP" "203.0.113.55" "Trusted proxy uses rightmost X-Forwarded-For hop"
+assert_eq "$LOG_IP" "203.0.113.55" "Trusted proxy prefers rightmost X-Forwarded-For hop over X-Real-IP"
 
 rm -f /tmp/ewaste_srv_$$.log
 echo "ALL TESTS PASSED"

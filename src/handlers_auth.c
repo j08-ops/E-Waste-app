@@ -131,6 +131,16 @@ void handle_register(int fd, db_ctx_t *db, const http_req_t *req) {
         send_error(fd, 400, "Bad Request", "Role must be 'user' or 'collector'");
         return;
     }
+    if (address && strlen(address) > 240) {
+        json_free(body);
+        send_error(fd, 400, "Bad Request", "Address must be under 240 characters");
+        return;
+    }
+    if (service_area && strlen(service_area) > 120) {
+        json_free(body);
+        send_error(fd, 400, "Bad Request", "Service area must be under 120 characters");
+        return;
+    }
 
     char salt[SALT_HEX_LEN];
     char pass_hash[HASH_HEX_LEN];
@@ -251,12 +261,22 @@ void handle_register(int fd, db_ctx_t *db, const http_req_t *req) {
     }
     sb_append_str(&sb, "}");
 
+    if (sb.oom) {
+        sb_free(&sb);
+        json_free(body);
+        send_error(fd, 500, "Internal Server Error", "OOM");
+        return;
+    }
     send_json_with_cookie(fd, 201, "Created", cookie_hdr, sb.data);
     sb_free(&sb);
     json_free(body);
 }
 
 void handle_verify(int fd, db_ctx_t *db, const http_req_t *req) {
+    if (req->user.suspended) {
+        send_error(fd, 403, "Forbidden", "Account suspended by administrator");
+        return;
+    }
     json_value_t *body = json_parse(req->body);
     if (!body || body->type != JSON_OBJECT) {
         json_free(body);
@@ -285,6 +305,7 @@ void handle_verify(int fd, db_ctx_t *db, const http_req_t *req) {
 
     sqlite3_stmt *stmt = NULL;
     int verified = 0;
+    int suspended = 0;
     char expected_hash[HASH_HEX_LEN] = {0};
     int64_t exp_at = 0;
     int attempts = 0;
@@ -292,21 +313,26 @@ void handle_verify(int fd, db_ctx_t *db, const http_req_t *req) {
 
     if (sqlite3_prepare_v2(
             db->conn,
-            "SELECT verified, verify_code_hash, verify_expires_at, verify_attempts FROM users WHERE id = ?",
+            "SELECT verified, suspended, verify_code_hash, verify_expires_at, verify_attempts FROM users WHERE id = ?",
             -1, &stmt, NULL) == SQLITE_OK) {
         sqlite3_bind_int64(stmt, 1, req->user.user_id);
         if (sqlite3_step(stmt) == SQLITE_ROW) {
             verified = sqlite3_column_int(stmt, 0);
-            const char *h = (const char *)sqlite3_column_text(stmt, 1);
+            suspended = sqlite3_column_int(stmt, 1);
+            const char *h = (const char *)sqlite3_column_text(stmt, 2);
             if (h) safe_strncpy(expected_hash, h, sizeof(expected_hash));
-            exp_at = sqlite3_column_int64(stmt, 2);
-            attempts = sqlite3_column_int(stmt, 3);
+            exp_at = sqlite3_column_int64(stmt, 3);
+            attempts = sqlite3_column_int(stmt, 4);
             found = 1;
         }
         sqlite3_finalize(stmt);
     }
 
-    if (found && verified) {
+    if (found && suspended) {
+        err_code = 403;
+        err_status = "Forbidden";
+        safe_strncpy(err_msg, "Account suspended by administrator", sizeof(err_msg));
+    } else if (found && verified) {
         already = 1;
         ok = 1;
     } else if (found) {
@@ -373,6 +399,10 @@ void handle_verify(int fd, db_ctx_t *db, const http_req_t *req) {
 }
 
 void handle_verify_resend(int fd, db_ctx_t *db, const http_req_t *req) {
+    if (req->user.suspended) {
+        send_error(fd, 403, "Forbidden", "Account suspended by administrator");
+        return;
+    }
     if (req->user.verified) {
         send_error(fd, 400, "Bad Request", "Account is already verified");
         return;
@@ -397,7 +427,7 @@ void handle_verify_resend(int fd, db_ctx_t *db, const http_req_t *req) {
     sqlite3_stmt *qstmt = NULL;
     if (sqlite3_prepare_v2(
             db->conn,
-            "SELECT verify_resend_count, verify_resend_window FROM users WHERE id = ? AND verified = 0",
+            "SELECT verify_resend_count, verify_resend_window FROM users WHERE id = ? AND verified = 0 AND suspended = 0",
             -1, &qstmt, NULL) == SQLITE_OK) {
         sqlite3_bind_int64(qstmt, 1, req->user.user_id);
         if (sqlite3_step(qstmt) == SQLITE_ROW) {
@@ -421,7 +451,7 @@ void handle_verify_resend(int fd, db_ctx_t *db, const http_req_t *req) {
                     db->conn,
                     "UPDATE users SET verify_code_hash = ?, verify_expires_at = ?, verify_attempts = 0, "
                     "verify_resend_count = ?, verify_resend_window = ? "
-                    "WHERE id = ? AND verified = 0",
+                    "WHERE id = ? AND verified = 0 AND suspended = 0",
                     -1, &stmt, NULL) == SQLITE_OK) {
                 sqlite3_bind_text(stmt, 1, verify_hash, -1, SQLITE_STATIC);
                 sqlite3_bind_int64(stmt, 2, exp_at);
@@ -463,8 +493,21 @@ void handle_verify_resend(int fd, db_ctx_t *db, const http_req_t *req) {
         sb_append_json_str(&sb, verify_code);
     }
     sb_append_str(&sb, "}");
+    if (sb.oom) {
+        sb_free(&sb);
+        send_error(fd, 500, "Internal Server Error", "OOM");
+        return;
+    }
     send_json(fd, 200, "OK", sb.data);
     sb_free(&sb);
+}
+
+static void build_session_cookie_hdr(const char *raw_token, char *out_cookie, size_t cookie_sz) {
+    const char *use_https = getenv("EWASTE_HTTPS");
+    int secure_flag = (use_https && strcmp(use_https, "1") == 0);
+    snprintf(out_cookie, cookie_sz,
+             "ewaste_session=%s; HttpOnly; SameSite=Strict; Path=/; Max-Age=%d%s",
+             raw_token, SESSION_TTL_SEC, secure_flag ? "; Secure" : "");
 }
 
 void handle_login(int fd, db_ctx_t *db, const http_req_t *req) {
@@ -479,9 +522,9 @@ void handle_login(int fd, db_ctx_t *db, const http_req_t *req) {
     const char *password = json_obj_get_str(body, "password");
     const char *selected_role = json_obj_get_str(body, "role");
 
-    if (!email_raw || !password || !selected_role) {
+    if (!email_raw || !password || !selected_role || strlen(selected_role) > 16) {
         json_free(body);
-        send_error(fd, 400, "Bad Request", "Email, password, and role are required");
+        send_error(fd, 400, "Bad Request", "Email, password, and valid role are required");
         return;
     }
 
@@ -493,13 +536,17 @@ void handle_login(int fd, db_ctx_t *db, const http_req_t *req) {
     char address[256] = {0}, service_area[128] = {0};
     char pass_hash[HASH_HEX_LEN] = {0}, pass_salt[SALT_HEX_LEN] = {0};
     int verified = 0;
+    int suspended = 0;
+    int failed_attempts = 0;
+    int64_t locked_until = 0;
     double rating = 5.0;
     int found = 0;
 
     pthread_mutex_lock(&db->lock);
     sqlite3_stmt *stmt = NULL;
     const char *sql =
-        "SELECT id, name, phone, password_hash, password_salt, role, address, service_area, verified, rating "
+        "SELECT id, name, phone, password_hash, password_salt, role, address, service_area, "
+        "       verified, suspended, failed_login_attempts, login_locked_until, rating "
         "FROM users WHERE LOWER(email) = ?";
     if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) == SQLITE_OK) {
         sqlite3_bind_text(stmt, 1, email, -1, SQLITE_TRANSIENT);
@@ -513,21 +560,83 @@ void handle_login(int fd, db_ctx_t *db, const http_req_t *req) {
             safe_strncpy(address, (const char *)sqlite3_column_text(stmt, 6), sizeof(address));
             safe_strncpy(service_area, (const char *)sqlite3_column_text(stmt, 7), sizeof(service_area));
             verified = sqlite3_column_int(stmt, 8);
-            rating = sqlite3_column_double(stmt, 9);
+            suspended = sqlite3_column_int(stmt, 9);
+            failed_attempts = sqlite3_column_int(stmt, 10);
+            locked_until = sqlite3_column_int64(stmt, 11);
+            rating = sqlite3_column_double(stmt, 12);
             found = 1;
         }
         sqlite3_finalize(stmt);
     }
     pthread_mutex_unlock(&db->lock);
 
-    int pass_ok = found ? auth_verify_password(password, pass_salt, pass_hash) : 0;
+    int64_t now = now_epoch();
+    int is_locked = (found && locked_until > now);
+
+    /* Always execute PBKDF2 to eliminate account-existence timing side-channels */
+    static const char DUMMY_SALT[SALT_HEX_LEN] = "00000000000000000000000000000000";
+    static const char DUMMY_HASH[HASH_HEX_LEN] =
+        "0000000000000000000000000000000000000000000000000000000000000000";
+    int pass_ok = (found && !is_locked)
+        ? auth_verify_password(password, pass_salt, pass_hash)
+        : (auth_verify_password(password, DUMMY_SALT, DUMMY_HASH) && 0);
     int role_ok = found ? (strcmp(role, selected_role) == 0) : 0;
 
+    if (is_locked) {
+        db_audit(db, 0, uid, "login_locked", "user", uid, "", selected_role, req->client_ip);
+        json_free(body);
+        send_error(fd, 429, "Too Many Requests", "Too many failed login attempts. Try again in 15 minutes.");
+        return;
+    }
+
     if (!found || !pass_ok || !role_ok) {
-        db_audit(db, 0, uid, "login_failed", "user", uid, "", selected_role, req->client_ip);
+        if (found) {
+            int next_failed = (locked_until > 0 && now >= locked_until) ? 1 : (failed_attempts + 1);
+            int lock_now = (next_failed >= LOGIN_MAX_FAILED);
+            int64_t next_lock_until = lock_now ? (now + LOGIN_LOCKOUT_SEC) : 0;
+
+            pthread_mutex_lock(&db->lock);
+            sqlite3_stmt *fstmt = NULL;
+            if (sqlite3_prepare_v2(
+                    db->conn,
+                    "UPDATE users SET failed_login_attempts = ?, login_locked_until = ? WHERE id = ?",
+                    -1, &fstmt, NULL) == SQLITE_OK) {
+                sqlite3_bind_int(fstmt, 1, next_failed);
+                sqlite3_bind_int64(fstmt, 2, next_lock_until);
+                sqlite3_bind_int64(fstmt, 3, uid);
+                sqlite3_step(fstmt);
+                sqlite3_finalize(fstmt);
+            }
+            db_audit(db, 1, uid, "login_failed", "user", uid, "",
+                     lock_now ? "locked" : selected_role, req->client_ip);
+            pthread_mutex_unlock(&db->lock);
+        } else {
+            db_audit(db, 0, 0, "login_failed", "user", 0, "", selected_role, req->client_ip);
+        }
         json_free(body);
         send_error(fd, 401, "Unauthorized", "Invalid credentials or role selection");
         return;
+    }
+
+    if (suspended) {
+        db_audit(db, 0, uid, "login_suspended", "user", uid, "", role, req->client_ip);
+        json_free(body);
+        send_error(fd, 403, "Forbidden", "Account suspended by administrator");
+        return;
+    }
+
+    if (failed_attempts > 0 || locked_until > 0) {
+        pthread_mutex_lock(&db->lock);
+        sqlite3_stmt *rstmt = NULL;
+        if (sqlite3_prepare_v2(
+                db->conn,
+                "UPDATE users SET failed_login_attempts = 0, login_locked_until = 0 WHERE id = ?",
+                -1, &rstmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(rstmt, 1, uid);
+            sqlite3_step(rstmt);
+            sqlite3_finalize(rstmt);
+        }
+        pthread_mutex_unlock(&db->lock);
     }
 
     char cookie_hdr[512];
@@ -549,6 +658,12 @@ void handle_login(int fd, db_ctx_t *db, const http_req_t *req) {
     sb_append_json_str(&sb, csrf_tok);
     sb_append_str(&sb, "}");
 
+    if (sb.oom) {
+        sb_free(&sb);
+        json_free(body);
+        send_error(fd, 500, "Internal Server Error", "OOM");
+        return;
+    }
     send_json_with_cookie(fd, 200, "OK", cookie_hdr, sb.data);
     sb_free(&sb);
     json_free(body);
@@ -568,10 +683,13 @@ void handle_logout(int fd, db_ctx_t *db, const http_req_t *req) {
         pthread_mutex_unlock(&db->lock);
     }
 
-    send_json_with_cookie(
-        fd, 200, "OK",
-        "ewaste_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
-        "{\"logged_out\":true}");
+    const char *use_https = getenv("EWASTE_HTTPS");
+    int secure_flag = (use_https && strcmp(use_https, "1") == 0);
+    char cookie_hdr[128];
+    snprintf(cookie_hdr, sizeof(cookie_hdr),
+             "ewaste_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0%s",
+             secure_flag ? "; Secure" : "");
+    send_json_with_cookie(fd, 200, "OK", cookie_hdr, "{\"logged_out\":true}");
 }
 
 void handle_change_password(int fd, db_ctx_t *db, const http_req_t *req) {
@@ -623,15 +741,26 @@ void handle_change_password(int fd, db_ctx_t *db, const http_req_t *req) {
     json_free(body);
 
     char cur_tok_hash[TOKEN_HEX_LEN] = {0};
-    auth_sha256_hex(req->session_token, cur_tok_hash);
+    char new_raw_tok[TOKEN_HEX_LEN] = {0};
+    char new_tok_hash[TOKEN_HEX_LEN] = {0};
+    char new_csrf[TOKEN_HEX_LEN] = {0};
+    if (auth_sha256_hex(req->session_token, cur_tok_hash) != 0 ||
+        auth_random_hex(new_raw_tok, TOKEN_BYTES) != 0 ||
+        auth_sha256_hex(new_raw_tok, new_tok_hash) != 0 ||
+        auth_random_hex(new_csrf, TOKEN_BYTES) != 0) {
+        send_error(fd, 500, "Internal Server Error", "Crypto failure");
+        return;
+    }
 
+    int64_t new_exp = now_epoch() + SESSION_TTL_SEC;
     int ok = 0;
     pthread_mutex_lock(&db->lock);
     if (sqlite3_exec(db->conn, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK) {
         sqlite3_stmt *ustmt = NULL;
         if (sqlite3_prepare_v2(
                 db->conn,
-                "UPDATE users SET password_hash = ?, password_salt = ? WHERE id = ?",
+                "UPDATE users SET password_hash = ?, password_salt = ?, "
+                "failed_login_attempts = 0, login_locked_until = 0 WHERE id = ?",
                 -1, &ustmt, NULL) == SQLITE_OK) {
             sqlite3_bind_text(ustmt, 1, new_hash, -1, SQLITE_STATIC);
             sqlite3_bind_text(ustmt, 2, new_salt, -1, SQLITE_STATIC);
@@ -640,13 +769,31 @@ void handle_change_password(int fd, db_ctx_t *db, const http_req_t *req) {
             sqlite3_finalize(ustmt);
         }
         if (ok) {
+            sqlite3_stmt *rstmt = NULL;
+            if (sqlite3_prepare_v2(
+                    db->conn,
+                    "UPDATE sessions SET token_hash = ?, csrf_token = ?, expires_at = ? "
+                    "WHERE user_id = ? AND token_hash = ?",
+                    -1, &rstmt, NULL) == SQLITE_OK) {
+                sqlite3_bind_text(rstmt, 1, new_tok_hash, -1, SQLITE_STATIC);
+                sqlite3_bind_text(rstmt, 2, new_csrf, -1, SQLITE_STATIC);
+                sqlite3_bind_int64(rstmt, 3, new_exp);
+                sqlite3_bind_int64(rstmt, 4, req->user.user_id);
+                sqlite3_bind_text(rstmt, 5, cur_tok_hash, -1, SQLITE_STATIC);
+                if (sqlite3_step(rstmt) != SQLITE_DONE || sqlite3_changes(db->conn) != 1) ok = 0;
+                sqlite3_finalize(rstmt);
+            } else {
+                ok = 0;
+            }
+        }
+        if (ok) {
             sqlite3_stmt *sstmt = NULL;
             if (sqlite3_prepare_v2(
                     db->conn,
                     "DELETE FROM sessions WHERE user_id = ? AND token_hash != ?",
                     -1, &sstmt, NULL) == SQLITE_OK) {
                 sqlite3_bind_int64(sstmt, 1, req->user.user_id);
-                sqlite3_bind_text(sstmt, 2, cur_tok_hash, -1, SQLITE_STATIC);
+                sqlite3_bind_text(sstmt, 2, new_tok_hash, -1, SQLITE_STATIC);
                 if (sqlite3_step(sstmt) != SQLITE_DONE) ok = 0;
                 sqlite3_finalize(sstmt);
             } else {
@@ -667,21 +814,39 @@ void handle_change_password(int fd, db_ctx_t *db, const http_req_t *req) {
         send_error(fd, 500, "Internal Server Error", "Could not update password");
         return;
     }
-    send_json(fd, 200, "OK", "{\"password_updated\":true}");
+
+    char cookie_hdr[512];
+    build_session_cookie_hdr(new_raw_tok, cookie_hdr, sizeof(cookie_hdr));
+    strbuf_t sb;
+    sb_init(&sb, 192);
+    sb_append_str(&sb, "{\"password_updated\":true,\"csrf_token\":");
+    sb_append_json_str(&sb, new_csrf);
+    sb_append_str(&sb, "}");
+    if (sb.oom) {
+        sb_free(&sb);
+        send_error(fd, 500, "Internal Server Error", "OOM");
+        return;
+    }
+    send_json_with_cookie(fd, 200, "OK", cookie_hdr, sb.data);
+    sb_free(&sb);
 }
 
 void handle_me(int fd, db_ctx_t *db, const http_req_t *req) {
     int64_t balance = 0;
+    int64_t reserved = 0;
     int64_t hold_until = 0;
 
     pthread_mutex_lock(&db->lock);
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db->conn, "SELECT balance_paise, hold_until FROM wallets WHERE user_id = ?",
-                           -1, &stmt, NULL) == SQLITE_OK) {
+    if (sqlite3_prepare_v2(
+            db->conn,
+            "SELECT balance_paise, reserved_paise, hold_until FROM wallets WHERE user_id = ?",
+            -1, &stmt, NULL) == SQLITE_OK) {
         sqlite3_bind_int64(stmt, 1, req->user.user_id);
         if (sqlite3_step(stmt) == SQLITE_ROW) {
             balance = sqlite3_column_int64(stmt, 0);
-            hold_until = sqlite3_column_int64(stmt, 1);
+            reserved = sqlite3_column_int64(stmt, 1);
+            hold_until = sqlite3_column_int64(stmt, 2);
         }
         sqlite3_finalize(stmt);
     }
@@ -693,12 +858,17 @@ void handle_me(int fd, db_ctx_t *db, const http_req_t *req) {
     append_user_json(&sb, req->user.user_id, req->user.name, req->user.email,
                      req->user.phone, req->user.role, req->user.address,
                      req->user.service_area, req->user.verified, req->user.rating);
-    sb_appendf(&sb, ",\"wallet\":{\"balance_paise\":%" PRId64 ",\"hold_until\":%" PRId64 "}",
-               balance, hold_until);
+    sb_appendf(&sb, ",\"wallet\":{\"balance_paise\":%" PRId64 ",\"reserved_paise\":%" PRId64 ",\"hold_until\":%" PRId64 "}",
+               balance, reserved, hold_until);
     sb_append_str(&sb, ",\"csrf_token\":");
     sb_append_json_str(&sb, req->user.csrf_token);
     sb_append_str(&sb, "}");
 
+    if (sb.oom) {
+        sb_free(&sb);
+        send_error(fd, 500, "Internal Server Error", "OOM");
+        return;
+    }
     send_json(fd, 200, "OK", sb.data);
     sb_free(&sb);
 }

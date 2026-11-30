@@ -22,6 +22,7 @@ typedef struct {
     char    address[256];
     char    service_area[128];
     int     verified;
+    int     suspended;
     double  rating;
     char    csrf_token[TOKEN_HEX_LEN];
 } auth_user_t;

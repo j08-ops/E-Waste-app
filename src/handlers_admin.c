@@ -48,6 +48,11 @@ void handle_admin_overview(int fd, db_ctx_t *db, const http_req_t *req) {
                "\"completed_pickups\":%" PRId64 ",\"settled_paise\":%" PRId64 "}",
                total_users, total_collectors, total_pickups,
                active_pickups, completed_pickups, settled_paise);
+    if (sb.oom) {
+        sb_free(&sb);
+        send_error(fd, 500, "Internal Server Error", "OOM");
+        return;
+    }
     send_json(fd, 200, "OK", sb.data);
     sb_free(&sb);
 }
@@ -85,6 +90,11 @@ void handle_admin_users(int fd, db_ctx_t *db, const http_req_t *req) {
     pthread_mutex_unlock(&db->lock);
 
     sb_append_str(&sb, "]}");
+    if (sb.oom) {
+        sb_free(&sb);
+        send_error(fd, 500, "Internal Server Error", "OOM");
+        return;
+    }
     send_json(fd, 200, "OK", sb.data);
     sb_free(&sb);
 }
@@ -98,34 +108,60 @@ void handle_admin_verify_user(int fd, db_ctx_t *db, const http_req_t *req, int64
     }
     json_free(body);
 
+    int found = 0;
+    int is_admin_target = 0;
     int changed = 0;
     pthread_mutex_lock(&db->lock);
     if (sqlite3_exec(db->conn, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK) {
-        sqlite3_stmt *stmt = NULL;
-        if (sqlite3_prepare_v2(db->conn, "UPDATE users SET verified = ? WHERE id = ?", -1, &stmt, NULL) == SQLITE_OK) {
-            sqlite3_bind_int(stmt, 1, verified ? 1 : 0);
-            sqlite3_bind_int64(stmt, 2, target_id);
-            if (sqlite3_step(stmt) == SQLITE_DONE) changed = sqlite3_changes(db->conn);
-            sqlite3_finalize(stmt);
-        }
-        if (changed == 1 && !verified) {
-            sqlite3_stmt *sstmt = NULL;
-            if (sqlite3_prepare_v2(db->conn, "DELETE FROM sessions WHERE user_id = ?", -1, &sstmt, NULL) == SQLITE_OK) {
-                sqlite3_bind_int64(sstmt, 1, target_id);
-                sqlite3_step(sstmt);
-                sqlite3_finalize(sstmt);
+        sqlite3_stmt *qstmt = NULL;
+        if (sqlite3_prepare_v2(db->conn, "SELECT role FROM users WHERE id = ?", -1, &qstmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(qstmt, 1, target_id);
+            if (sqlite3_step(qstmt) == SQLITE_ROW) {
+                const char *r = (const char *)sqlite3_column_text(qstmt, 0);
+                found = 1;
+                if (r && strcmp(r, "admin") == 0) is_admin_target = 1;
             }
+            sqlite3_finalize(qstmt);
         }
-        if (changed == 1) {
-            db_audit(db, 1, req->user.user_id, "admin_set_verified", "user",
-                     target_id, "", verified ? "verified" : "unverified", req->client_ip);
+        if (found && !is_admin_target) {
+            sqlite3_stmt *stmt = NULL;
+            if (sqlite3_prepare_v2(
+                    db->conn,
+                    "UPDATE users SET verified = ?, suspended = ? WHERE id = ?",
+                    -1, &stmt, NULL) == SQLITE_OK) {
+                sqlite3_bind_int(stmt, 1, verified ? 1 : 0);
+                sqlite3_bind_int(stmt, 2, verified ? 0 : 1);
+                sqlite3_bind_int64(stmt, 3, target_id);
+                if (sqlite3_step(stmt) == SQLITE_DONE) changed = sqlite3_changes(db->conn);
+                sqlite3_finalize(stmt);
+            }
+            if (changed == 1 && !verified) {
+                sqlite3_stmt *sstmt = NULL;
+                if (sqlite3_prepare_v2(db->conn, "DELETE FROM sessions WHERE user_id = ?", -1, &sstmt, NULL) == SQLITE_OK) {
+                    sqlite3_bind_int64(sstmt, 1, target_id);
+                    sqlite3_step(sstmt);
+                    sqlite3_finalize(sstmt);
+                }
+            }
+            if (changed == 1) {
+                db_audit(db, 1, req->user.user_id, "admin_set_verified", "user",
+                         target_id, "", verified ? "verified" : "suspended", req->client_ip);
+            }
         }
         sqlite3_exec(db->conn, "COMMIT", NULL, NULL, NULL);
     }
     pthread_mutex_unlock(&db->lock);
 
-    if (changed != 1) {
+    if (!found) {
         send_error(fd, 404, "Not Found", "User not found");
+        return;
+    }
+    if (is_admin_target) {
+        send_error(fd, 403, "Forbidden", "Cannot modify verification of admin accounts");
+        return;
+    }
+    if (changed != 1) {
+        send_error(fd, 500, "Internal Server Error", "Could not update user");
         return;
     }
     send_json(fd, 200, "OK", verified ? "{\"verified\":true}" : "{\"verified\":false}");
@@ -171,6 +207,11 @@ void handle_admin_audit(int fd, db_ctx_t *db, const http_req_t *req) {
     pthread_mutex_unlock(&db->lock);
 
     sb_append_str(&sb, "]}");
+    if (sb.oom) {
+        sb_free(&sb);
+        send_error(fd, 500, "Internal Server Error", "OOM");
+        return;
+    }
     send_json(fd, 200, "OK", sb.data);
     sb_free(&sb);
 }
