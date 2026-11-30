@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>E-Waste Portal - Login &amp; Register</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">E</span>
+      <span>E-Waste Pickup Portal</span>
+    </div>
+    <div class="topbar-meta muted">On-demand doorstep recycling &amp; instant payout</div>
+  </header>
+
+  <main class="auth-container">
+    <section class="card">
+      <div class="tabs">
+        <button class="tab-btn active" id="tab-login" type="button">Sign In</button>
+        <button class="tab-btn" id="tab-register" type="button">Create Account</button>
+      </div>
+
+      <div id="auth-alert" class="banner hidden"></div>
+
+      <!-- Login Form -->
+      <form id="login-form">
+        <div class="field">
+          <label>Select Account Type</label>
+          <div class="role-picker three-col" id="login-role-picker">
+            <button type="button" class="role-option selected" data-role="user">
+              <strong>Household</strong>
+              <span>Request pickup &amp; get paid</span>
+            </button>
+            <button type="button" class="role-option" data-role="collector">
+              <strong>Collector</strong>
+              <span>Accept jobs &amp; weigh items</span>
+            </button>
+            <button type="button" class="role-option" data-role="admin">
+              <strong>Admin</strong>
+              <span>Operations</span>
+            </button>
+          </div>
+          <input type="hidden" id="login-role" value="user">
+        </div>
+
+        <div class="field">
+          <label for="login-email">Email</label>
+          <input id="login-email" type="email" required placeholder="you@example.com">
+        </div>
+        <div class="field">
+          <label for="login-password">Password</label>
+          <div class="password-wrap">
+            <input id="login-password" type="password" required minlength="8" placeholder="Minimum 8 characters">
+            <button type="button" class="password-toggle" data-target="login-password" aria-label="Show password" aria-pressed="false">Show</button>
+          </div>
+        </div>
+        <button class="btn btn-primary btn-block" type="submit">Sign In</button>
+      </form>
+
+      <!-- Register Form -->
+      <form id="register-form" class="hidden">
+        <div class="field">
+          <label>I am signing up as</label>
+          <div class="role-picker" id="reg-role-picker">
+            <button type="button" class="role-option selected" data-role="user">
+              <strong>Household User</strong>
+              <span>Schedule doorstep e-waste pickup</span>
+            </button>
+            <button type="button" class="role-option" data-role="collector">
+              <strong>E-Waste Collector</strong>
+              <span>Collect, weigh &amp; pay households</span>
+            </button>
+          </div>
+          <input type="hidden" id="reg-role" value="user">
+        </div>
+
+        <div class="field-row">
+          <div class="field">
+            <label for="reg-name">Full Name</label>
+            <input id="reg-name" type="text" required minlength="2" placeholder="Raj Sharma">
+          </div>
+          <div class="field">
+            <label for="reg-phone">Phone Number</label>
+            <input id="reg-phone" type="tel" required minlength="10" placeholder="9876543210">
+          </div>
+        </div>
+
+        <div class="field-row">
+          <div class="field">
+            <label for="reg-email">Email</label>
+            <input id="reg-email" type="email" required placeholder="raj@example.com">
+          </div>
+          <div class="field">
+            <label for="reg-password">Password</label>
+            <div class="password-wrap">
+              <input id="reg-password" type="password" required minlength="8" placeholder="At least 8 characters">
+              <button type="button" class="password-toggle" data-target="reg-password" aria-label="Show password" aria-pressed="false">Show</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="field" id="reg-address-wrap">
+          <label for="reg-address">Pickup Address</label>
+          <input id="reg-address" type="text" placeholder="House 14, Block C, Sector 18, Rohini, Delhi">
+        </div>
+
+        <div class="field hidden" id="reg-area-wrap">
+          <label for="reg-area">Service Area</label>
+          <input id="reg-area" type="text" placeholder="North &amp; Central Delhi">
+        </div>
+
+        <button class="btn btn-primary btn-block" type="submit">Create Account</button>
+      </form>
+    </section>
+
+    <aside class="card">
+      <div class="card-title">Current Buyback Rates</div>
+      <p class="muted mb-sm">
+        Collectors weigh your items at pickup and send a quote bounded by these verified rates. You approve before any transfer completes.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Category</th>
+              <th>Rate / kg</th>
+              <th>Bounds</th>
+            </tr>
+          </thead>
+          <tbody id="rates-tbody">
+            <tr><td colspan="3" class="muted">Loading rates...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </aside>
+  </main>
+
+  <script src="/app.js"></script>
+  <script src="/index.js"></script>
+</body>
+</html>

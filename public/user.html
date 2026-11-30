@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Household Dashboard - E-Waste Portal</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">E</span>
+      <span>Household Dashboard</span>
+    </div>
+    <div class="topbar-meta">
+      <span id="nav-user"></span>
+      <span id="nav-verified" class="chip"></span>
+      <strong id="nav-balance">Rs 0.00</strong>
+      <button class="btn btn-sm" id="logout-btn" type="button">Log Out</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="verify-banner" class="banner banner-warn hidden">
+      <div>
+        <strong>Account verification required</strong> before creating pickup requests.
+        <span id="demo-code-hint"></span>
+      </div>
+      <form id="verify-form" class="inline-form">
+        <input id="verify-code" type="text" maxlength="6" placeholder="6-digit code" required>
+        <button class="btn btn-primary btn-sm" type="submit">Verify</button>
+        <button class="btn btn-sm" id="resend-verify-btn" type="button">Resend</button>
+      </form>
+    </div>
+
+    <div id="page-alert" class="banner hidden"></div>
+
+    <div class="grid-2">
+      <section class="card">
+        <div class="card-title">Request E-Waste Pickup</div>
+        <form id="pickup-form">
+          <div class="field-row">
+            <div class="field">
+              <label for="pickup-category">Category</label>
+              <select id="pickup-category" required></select>
+            </div>
+            <div class="field">
+              <label for="pickup-weight">Estimated Weight (kg)</label>
+              <input id="pickup-weight" type="number" step="0.1" min="0.1" max="500" value="2.0" required>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="pickup-address">Pickup Address</label>
+            <input id="pickup-address" type="text" required minlength="5" maxlength="240" placeholder="House / Flat, Street, City">
+          </div>
+
+          <div class="field-row">
+            <div class="field">
+              <label for="pickup-lat">Latitude</label>
+              <input id="pickup-lat" type="number" step="0.0001" value="28.6139" required>
+            </div>
+            <div class="field">
+              <label for="pickup-lon">Longitude</label>
+              <input id="pickup-lon" type="number" step="0.0001" value="77.2090" required>
+            </div>
+          </div>
+          <div class="field">
+            <button class="btn btn-sm" id="geo-btn" type="button">Use My Current Location</button>
+          </div>
+
+          <div class="field">
+            <label for="pickup-notes">Item Notes (optional)</label>
+            <input id="pickup-notes" type="text" maxlength="300" placeholder="e.g. 2 old laptops, working battery">
+          </div>
+
+          <div class="banner banner-ok" id="est-preview">Estimated payout will appear here</div>
+
+          <button class="btn btn-primary btn-block" type="submit">Submit Pickup Request</button>
+        </form>
+      </section>
+
+      <section class="card">
+        <div class="card-title">
+          <span>My Wallet &amp; Payouts</span>
+          <strong id="wallet-bal">Rs 0.00</strong>
+        </div>
+        <p class="muted" id="wallet-hold"></p>
+
+        <form id="withdraw-form" class="inline-form my-md">
+          <input id="withdraw-rupees" type="number" min="10" step="1" placeholder="Amount (Rs)" required>
+          <input id="withdraw-dest" type="text" placeholder="UPI ID (e.g. raj@upi)" required>
+          <button class="btn btn-sm btn-primary" type="submit">Withdraw</button>
+        </form>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Type</th>
+                <th>Amount</th>
+                <th>Ref</th>
+                <th>Time</th>
+              </tr>
+            </thead>
+            <tbody id="tx-tbody">
+              <tr><td colspan="4" class="muted">No transactions yet</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <section class="card">
+      <div class="card-title">
+        <span>My Pickup Requests</span>
+        <button class="btn btn-sm" id="refresh-btn" type="button">Refresh</button>
+      </div>
+      <div id="pickups-list" class="pickup-list">
+        <p class="muted">Loading pickups...</p>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">Change Password</div>
+      <form id="password-form" class="inline-form">
+        <input type="password" name="current_password" required minlength="8" placeholder="Current password">
+        <input type="password" name="new_password" required minlength="8" placeholder="New password (8+)">
+        <button class="btn btn-sm" type="submit">Update Password</button>
+      </form>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+  <script src="/user.js"></script>
+</body>
+</html>

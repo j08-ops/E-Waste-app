@@ -1,0 +1,15 @@
+# Compiled artifacts
+*.o
+ewaste-portal
+ewaste-portal-asan
+
+# Local database & backups
+*.db
+*.db-wal
+*.db-shm
+backups/
+
+# Environment & secrets
+.env
+.env.*
+*.log

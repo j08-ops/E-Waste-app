@@ -1,0 +1,30 @@
+[Unit]
+Description=E-Waste Pickup Portal (C HTTP Server)
+After=network.target
+
+[Service]
+Type=simple
+User=ewaste
+Group=ewaste
+WorkingDirectory=/opt/ewaste-portal
+Environment=EWASTE_HOST=127.0.0.1
+Environment=EWASTE_PORT=8080
+Environment=EWASTE_DB=/var/lib/ewaste-portal/ewaste.db
+Environment=EWASTE_PUBLIC_DIR=/opt/ewaste-portal/public
+Environment=EWASTE_HTTPS=1
+Environment=EWASTE_PROD=1
+Environment=EWASTE_TRUST_PROXY=1
+# Set EWASTE_ADMIN_PASS (12+ chars) before first startup:
+# Environment=EWASTE_ADMIN_PASS=change-this-long-secret
+ExecStart=/opt/ewaste-portal/ewaste-portal
+Restart=on-failure
+RestartSec=3
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/ewaste-portal
+
+[Install]
+WantedBy=multi-user.target

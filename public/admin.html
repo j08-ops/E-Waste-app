@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Admin Panel - E-Waste Portal</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">E</span>
+      <span>Admin Operations</span>
+    </div>
+    <div class="topbar-meta">
+      <span id="nav-user"></span>
+      <button class="btn btn-sm" id="refresh-btn" type="button">Refresh</button>
+      <button class="btn btn-sm" id="logout-btn" type="button">Log Out</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="page-alert" class="banner hidden"></div>
+
+    <div class="stats-row" id="stats-row"></div>
+
+    <section class="card">
+      <div class="card-title">Users &amp; Collectors</div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Name</th>
+              <th>Email</th>
+              <th>Role</th>
+              <th>Verified</th>
+              <th>Wallet</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="users-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">Buyback Rates</div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Category</th>
+              <th>Rate / kg (Rs)</th>
+              <th>Min Payout (Rs)</th>
+              <th>Max Payout (Rs)</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="rates-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">All Pickups</div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Category</th>
+              <th>Household</th>
+              <th>Collector</th>
+              <th>Quote</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody id="pickups-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">Security Audit Log (Latest 100)</div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>User ID</th>
+              <th>Action</th>
+              <th>Entity</th>
+              <th>Transition</th>
+              <th>IP</th>
+            </tr>
+          </thead>
+          <tbody id="audit-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">Change Password</div>
+      <form id="password-form" class="inline-form">
+        <input type="password" name="current_password" required minlength="8" placeholder="Current password">
+        <input type="password" name="new_password" required minlength="8" placeholder="New password (8+)">
+        <button class="btn btn-sm" type="submit">Update Password</button>
+      </form>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+  <script src="/admin.js"></script>
+</body>
+</html>

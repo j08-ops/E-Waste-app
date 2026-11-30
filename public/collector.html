@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Collector Dashboard - E-Waste Portal</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">E</span>
+      <span>Collector Dashboard</span>
+    </div>
+    <div class="topbar-meta">
+      <span id="nav-user"></span>
+      <span id="nav-verified" class="chip"></span>
+      <strong id="nav-balance">Rs 0.00</strong>
+      <button class="btn btn-sm" id="logout-btn" type="button">Log Out</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="verify-banner" class="banner banner-warn hidden">
+      <div>
+        <strong>Account verification required</strong> before accepting jobs.
+        <span id="demo-code-hint"></span>
+      </div>
+      <form id="verify-form" class="inline-form">
+        <input id="verify-code" type="text" maxlength="6" placeholder="6-digit code" required>
+        <button class="btn btn-primary btn-sm" type="submit">Verify</button>
+        <button class="btn btn-sm" id="resend-verify-btn" type="button">Resend</button>
+      </form>
+    </div>
+
+    <div id="page-alert" class="banner hidden"></div>
+
+    <section class="card">
+      <div class="card-title">
+        <span>Collector Wallet (Used to Pay Households)</span>
+        <strong id="wallet-bal">Rs 0.00</strong>
+      </div>
+      <form id="topup-form" class="inline-form">
+        <input id="topup-rupees" type="number" min="1" max="50000" step="1" value="2000" required>
+        <button class="btn btn-primary btn-sm" type="submit">Add Funds (Demo Deposit)</button>
+      </form>
+    </section>
+
+    <div class="grid-2">
+      <section class="card">
+        <div class="card-title">
+          <span>Open Pickup Feed</span>
+          <button class="btn btn-sm" id="refresh-open-btn" type="button">Refresh</button>
+        </div>
+        <div id="open-feed" class="pickup-list">
+          <p class="muted">Loading open pickups...</p>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-title">
+          <span>My Active &amp; Past Jobs</span>
+          <button class="btn btn-sm" id="refresh-jobs-btn" type="button">Refresh</button>
+        </div>
+        <div id="my-jobs" class="pickup-list">
+          <p class="muted">Loading jobs...</p>
+        </div>
+      </section>
+    </div>
+
+    <section class="card">
+      <div class="card-title">Recent Ledger Activity</div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Type</th>
+              <th>Amount</th>
+              <th>Pickup / Ref</th>
+              <th>Time</th>
+            </tr>
+          </thead>
+          <tbody id="tx-tbody">
+            <tr><td colspan="4" class="muted">No transactions yet</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">Change Password</div>
+      <form id="password-form" class="inline-form">
+        <input type="password" name="current_password" required minlength="8" placeholder="Current password">
+        <input type="password" name="new_password" required minlength="8" placeholder="New password (8+)">
+        <button class="btn btn-sm" type="submit">Update Password</button>
+      </form>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+  <script src="/collector.js"></script>
+</body>
+</html>
