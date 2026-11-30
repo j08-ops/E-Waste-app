@@ -177,13 +177,16 @@ static int parse_http_request(int fd, http_req_t *req) {
     char hdr_buf[MAX_REQ_HEADER_SIZE + 1];
     size_t total = 0;
     char *hdr_end = NULL;
+    int64_t deadline = now_epoch() + 10;
 
     while (total < MAX_REQ_HEADER_SIZE) {
+        if (now_epoch() > deadline) return -1;
         ssize_t n = recv(fd, hdr_buf + total, MAX_REQ_HEADER_SIZE - total, 0);
         if (n <= 0) {
             if (n < 0 && errno == EINTR) continue;
             return -1;
         }
+        if (memchr(hdr_buf + total, '\0', (size_t)n) != NULL) return -4;
         total += (size_t)n;
         hdr_buf[total] = '\0';
         hdr_end = strstr(hdr_buf, "\r\n\r\n");
@@ -196,29 +199,34 @@ static int parse_http_request(int fd, http_req_t *req) {
 
     /* Parse request line */
     char *line_end = strstr(hdr_buf, "\r\n");
-    if (!line_end) return -1;
+    if (!line_end) return -4;
     *line_end = '\0';
 
     char *sp1 = strchr(hdr_buf, ' ');
-    if (!sp1) return -1;
+    if (!sp1) return -4;
     *sp1 = '\0';
     char *uri = sp1 + 1;
     char *sp2 = strchr(uri, ' ');
-    if (!sp2) return -1;
+    if (!sp2) return -4;
     *sp2 = '\0';
 
+    if (strlen(hdr_buf) >= sizeof(req->method)) return -4;
     safe_strncpy(req->method, hdr_buf, sizeof(req->method));
 
-    /* Split path and query */
+    /* Split path and query without silent truncation */
     char *qmark = strchr(uri, '?');
     if (qmark) {
         *qmark = '\0';
+        if (strlen(qmark + 1) >= sizeof(req->query)) return -3;
         safe_strncpy(req->query, qmark + 1, sizeof(req->query));
     }
+    if (strlen(uri) >= sizeof(req->path)) return -3;
     safe_strncpy(req->path, uri, sizeof(req->path));
 
     /* Parse headers */
     char *cur = line_end + 2;
+    int cl_count = 0;
+    const char *cl = NULL;
     while (cur < hdr_end && req->header_count < MAX_HEADERS) {
         char *next = strstr(cur, "\r\n");
         if (!next || next == cur) break;
@@ -228,6 +236,17 @@ static int parse_http_request(int fd, http_req_t *req) {
             *colon = '\0';
             char *val = colon + 1;
             while (*val == ' ' || *val == '\t') val++;
+            if (strlen(cur) >= sizeof(req->headers[0].name) ||
+                strlen(val) >= sizeof(req->headers[0].value)) {
+                return -4;
+            }
+            if (strcasecmp(cur, "Content-Length") == 0) {
+                cl_count++;
+                cl = req->headers[req->header_count].value;
+            }
+            if (strcasecmp(cur, "Transfer-Encoding") == 0) {
+                return -5;
+            }
             safe_strncpy(req->headers[req->header_count].name, cur,
                          sizeof(req->headers[req->header_count].name));
             safe_strncpy(req->headers[req->header_count].value, val,
@@ -237,12 +256,13 @@ static int parse_http_request(int fd, http_req_t *req) {
         cur = next + 2;
     }
 
+    if (cl_count > 1) return -4;
+
     /* Parse Content-Length */
-    const char *cl = get_header(req, "Content-Length");
     size_t content_len = 0;
     if (cl) {
         for (const char *p = cl; *p; p++) {
-            if (!isdigit((unsigned char)*p)) return -2;
+            if (!isdigit((unsigned char)*p)) return -4;
         }
         unsigned long long parsed_cl = strtoull(cl, NULL, 10);
         if (parsed_cl > MAX_REQ_BODY_SIZE) return -2;
@@ -255,6 +275,7 @@ static int parse_http_request(int fd, http_req_t *req) {
         size_t copied = leftover < content_len ? leftover : content_len;
         if (copied > 0) memcpy(req->body, hdr_end + 4, copied);
         while (copied < content_len) {
+            if (now_epoch() > deadline) return -1;
             ssize_t n = recv(fd, req->body + copied, content_len - copied, 0);
             if (n <= 0) {
                 if (n < 0 && errno == EINTR) continue;
@@ -313,13 +334,26 @@ static void serve_static(int fd, const char *public_dir, const char *req_path) {
     full_path[dir_len] = '/';
     memcpy(full_path + dir_len + 1, rel, rel_len + 1);
 
+    char real_pub[4096];
+    char real_file[4096];
+    if (!realpath(public_dir, real_pub) || !realpath(full_path, real_file)) {
+        send_error(fd, 404, "Not Found", "File not found");
+        return;
+    }
+    size_t pub_len = strlen(real_pub);
+    if (strncmp(real_file, real_pub, pub_len) != 0 ||
+        (real_file[pub_len] != '/' && real_file[pub_len] != '\0')) {
+        send_error(fd, 403, "Forbidden", "Invalid path");
+        return;
+    }
+
     struct stat st;
-    if (stat(full_path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > 2 * 1024 * 1024) {
+    if (lstat(full_path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > 2 * 1024 * 1024) {
         send_error(fd, 404, "Not Found", "File not found");
         return;
     }
 
-    int f = open(full_path, O_RDONLY);
+    int f = open(real_file, O_RDONLY | O_NOFOLLOW);
     if (f < 0) {
         send_error(fd, 404, "Not Found", "File not found");
         return;
@@ -349,11 +383,27 @@ static int is_mutating_method(const char *m) {
             strcmp(m, "PATCH") == 0 || strcmp(m, "DELETE") == 0);
 }
 
+static int has_json_content_type(const http_req_t *req) {
+    const char *ct = get_header(req, "Content-Type");
+    if (!ct) return 0;
+    if (strncasecmp(ct, "application/json", 16) != 0) return 0;
+    char next = ct[16];
+    return (next == '\0' || next == ';' || isspace((unsigned char)next));
+}
+
 static void dispatch_api(int fd, db_ctx_t *db, http_req_t *req) {
     int is_auth = (strcmp(req->path, "/api/login") == 0 ||
-                   strcmp(req->path, "/api/register") == 0);
+                   strcmp(req->path, "/api/register") == 0 ||
+                   strcmp(req->path, "/api/verify") == 0 ||
+                   strcmp(req->path, "/api/verify/resend") == 0 ||
+                   strcmp(req->path, "/api/password") == 0);
     if (!rate_limiter_allow(req->client_ip, is_auth)) {
         send_error(fd, 429, "Too Many Requests", "Rate limit exceeded. Wait a minute.");
+        return;
+    }
+
+    if (is_mutating_method(req->method) && !has_json_content_type(req)) {
+        send_error(fd, 415, "Unsupported Media Type", "Content-Type must be application/json");
         return;
     }
 
@@ -531,15 +581,21 @@ static void apply_trusted_proxy_ip(http_req_t *req) {
     }
     const char *xff = get_header(req, "X-Forwarded-For");
     if (xff && *xff) {
-        char first[64];
-        size_t i = 0;
-        while (xff[i] && xff[i] != ',' && !isspace((unsigned char)xff[i]) && i + 1 < sizeof(first)) {
-            first[i] = xff[i];
-            i++;
-        }
-        first[i] = '\0';
-        if (is_valid_ip_chars(first)) {
-            safe_strncpy(req->client_ip, first, sizeof(req->client_ip));
+        /* Read rightmost hop appended by the trusted proxy to prevent client spoofing */
+        const char *end = xff + strlen(xff);
+        while (end > xff && (isspace((unsigned char)end[-1]) || end[-1] == ',')) end--;
+        const char *start = end;
+        while (start > xff && start[-1] != ',') start--;
+        while (start < end && isspace((unsigned char)*start)) start++;
+
+        size_t len = (size_t)(end - start);
+        if (len > 0 && len < 64) {
+            char last[64];
+            memcpy(last, start, len);
+            last[len] = '\0';
+            if (is_valid_ip_chars(last)) {
+                safe_strncpy(req->client_ip, last, sizeof(req->client_ip));
+            }
         }
     }
 }
@@ -548,7 +604,7 @@ static void *handle_client(void *arg) {
     client_task_t *task = (client_task_t *)arg;
     int fd = task->client_fd;
 
-    struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
+    struct timeval tv = { .tv_sec = 4, .tv_usec = 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
@@ -559,6 +615,12 @@ static void *handle_client(void *arg) {
     int prc = parse_http_request(fd, &req);
     if (prc == -2) {
         send_error(fd, 413, "Payload Too Large", "Request body exceeds limit");
+    } else if (prc == -3) {
+        send_error(fd, 414, "URI Too Long", "Request URI exceeds limit");
+    } else if (prc == -4) {
+        send_error(fd, 400, "Bad Request", "Malformed HTTP headers");
+    } else if (prc == -5) {
+        send_error(fd, 501, "Not Implemented", "Transfer-Encoding not supported");
     } else if (prc == 0) {
         apply_trusted_proxy_ip(&req);
         if (strncmp(req.path, "/api/", 5) == 0) {

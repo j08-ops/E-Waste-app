@@ -2,10 +2,11 @@
 #include "common.h"
 #include "json.h"
 #include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
-static void append_pickup_row(strbuf_t *sb, sqlite3_stmt *stmt, int include_household_contact) {
+static void append_pickup_row(strbuf_t *sb, sqlite3_stmt *stmt, int redact_for_open_feed) {
     int64_t id = sqlite3_column_int64(stmt, 0);
     int64_t household_id = sqlite3_column_int64(stmt, 1);
     int64_t collector_id = sqlite3_column_type(stmt, 2) == SQLITE_NULL ? 0 : sqlite3_column_int64(stmt, 2);
@@ -37,8 +38,12 @@ static void append_pickup_row(strbuf_t *sb, sqlite3_stmt *stmt, int include_hous
     sb_appendf(sb, "\"estimated_weight_kg\":%.2f,", est_kg);
     sb_appendf(sb, "\"actual_weight_kg\":%.2f,", act_kg);
     sb_appendf(sb, "\"quoted_amount_paise\":%" PRId64 ",", quoted_paise);
-    sb_append_str(sb, "\"pickup_address\":"); sb_append_json_str(sb, address); sb_append_str(sb, ",");
-    sb_appendf(sb, "\"pickup_lat\":%.6f,\"pickup_lon\":%.6f,", lat, lon);
+    sb_append_str(sb, "\"pickup_address\":");
+    sb_append_json_str(sb, redact_for_open_feed ? "Hidden until job accepted" : address);
+    sb_append_str(sb, ",");
+    double out_lat = redact_for_open_feed ? (round(lat * 100.0) / 100.0) : lat;
+    double out_lon = redact_for_open_feed ? (round(lon * 100.0) / 100.0) : lon;
+    sb_appendf(sb, "\"pickup_lat\":%.6f,\"pickup_lon\":%.6f,", out_lat, out_lon);
     sb_append_str(sb, "\"notes\":"); sb_append_json_str(sb, notes); sb_append_str(sb, ",");
     sb_append_str(sb, "\"status\":"); sb_append_json_str(sb, status); sb_append_str(sb, ",");
 
@@ -46,9 +51,11 @@ static void append_pickup_row(strbuf_t *sb, sqlite3_stmt *stmt, int include_hous
     else sb_append_str(sb, "\"collector_rating\":null,");
 
     sb_appendf(sb, "\"created_at\":%" PRId64 ",\"updated_at\":%" PRId64 ",", created_at, updated_at);
-    sb_append_str(sb, "\"household_name\":"); sb_append_json_str(sb, hh_name); sb_append_str(sb, ",");
+    sb_append_str(sb, "\"household_name\":");
+    sb_append_json_str(sb, redact_for_open_feed ? "Verified Household" : hh_name);
+    sb_append_str(sb, ",");
     sb_append_str(sb, "\"household_phone\":");
-    sb_append_json_str(sb, include_household_contact ? hh_phone : "");
+    sb_append_json_str(sb, redact_for_open_feed ? "" : hh_phone);
     sb_append_str(sb, ",");
     sb_append_str(sb, "\"collector_name\":");
     sb_append_json_str(sb, col_name ? col_name : "");
@@ -222,7 +229,7 @@ void handle_list_pickups(int fd, db_ctx_t *db, const http_req_t *req) {
         while (sqlite3_step(stmt) == SQLITE_ROW) {
             if (!first) sb_append_str(&sb, ",");
             first = 0;
-            append_pickup_row(&sb, stmt, !is_open_feed);
+            append_pickup_row(&sb, stmt, is_open_feed);
         }
         sqlite3_finalize(stmt);
     }
@@ -274,6 +281,10 @@ void handle_accept_pickup(int fd, db_ctx_t *db, const http_req_t *req, int64_t p
 void handle_arrive_pickup(int fd, db_ctx_t *db, const http_req_t *req, int64_t pickup_id) {
     if (strcmp(req->user.role, "collector") != 0) {
         send_error(fd, 403, "Forbidden", "Collector role required");
+        return;
+    }
+    if (!req->user.verified) {
+        send_error(fd, 403, "Forbidden", "Account must be verified");
         return;
     }
 
@@ -356,6 +367,10 @@ void handle_cancel_pickup(int fd, db_ctx_t *db, const http_req_t *req, int64_t p
 void handle_complete_pickup(int fd, db_ctx_t *db, const http_req_t *req, int64_t pickup_id) {
     if (strcmp(req->user.role, "collector") != 0) {
         send_error(fd, 403, "Forbidden", "Collector role required");
+        return;
+    }
+    if (!req->user.verified) {
+        send_error(fd, 403, "Forbidden", "Account must be verified");
         return;
     }
 

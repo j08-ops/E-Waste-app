@@ -8,7 +8,7 @@
 
 typedef struct {
     char name[64];
-    char value[512];
+    char value[1024];
 } http_header_t;
 
 typedef struct {

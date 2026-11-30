@@ -45,6 +45,10 @@ void handle_quote_pickup(int fd, db_ctx_t *db, const http_req_t *req, int64_t pi
         send_error(fd, 403, "Forbidden", "Only collectors can submit quotes");
         return;
     }
+    if (!req->user.verified) {
+        send_error(fd, 403, "Forbidden", "Account must be verified");
+        return;
+    }
 
     json_value_t *body = json_parse(req->body);
     if (!body || body->type != JSON_OBJECT) {
@@ -156,6 +160,10 @@ void handle_quote_pickup(int fd, db_ctx_t *db, const http_req_t *req, int64_t pi
 void handle_settle_pickup(int fd, db_ctx_t *db, const http_req_t *req, int64_t pickup_id) {
     if (strcmp(req->user.role, "user") != 0) {
         send_error(fd, 403, "Forbidden", "Only the household user can approve quote and receive payment");
+        return;
+    }
+    if (!req->user.verified) {
+        send_error(fd, 403, "Forbidden", "Account must be verified");
         return;
     }
 
@@ -308,6 +316,10 @@ void handle_settle_pickup(int fd, db_ctx_t *db, const http_req_t *req, int64_t p
 void handle_reject_quote(int fd, db_ctx_t *db, const http_req_t *req, int64_t pickup_id) {
     if (strcmp(req->user.role, "user") != 0) {
         send_error(fd, 403, "Forbidden", "Household user required");
+        return;
+    }
+    if (!req->user.verified) {
+        send_error(fd, 403, "Forbidden", "Account must be verified");
         return;
     }
 
@@ -500,6 +512,10 @@ void handle_wallet_topup(int fd, db_ctx_t *db, const http_req_t *req) {
 }
 
 void handle_wallet_withdraw(int fd, db_ctx_t *db, const http_req_t *req) {
+    if (!req->user.verified) {
+        send_error(fd, 403, "Forbidden", "Account must be verified before withdrawing funds");
+        return;
+    }
     json_value_t *body = json_parse(req->body);
     int64_t amount = 0;
     const char *dest = body ? json_obj_get_str(body, "destination") : NULL;

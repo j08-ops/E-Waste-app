@@ -356,6 +356,12 @@ const char *json_obj_get_str(const json_value_t *obj, const char *key) {
 int json_obj_get_int64(const json_value_t *obj, const char *key, int64_t *out) {
     const json_value_t *v = json_obj_get(obj, key);
     if (!v || v->type != JSON_NUMBER) return 0;
+    /* Keep within exact IEEE-754 integer precision to prevent llround overflow UB */
+    if (!isfinite(v->u.num_val) ||
+        v->u.num_val < -9007199254740991.0 ||
+        v->u.num_val > 9007199254740991.0) {
+        return 0;
+    }
     *out = (int64_t)llround(v->u.num_val);
     return 1;
 }
@@ -391,9 +397,18 @@ void sb_free(strbuf_t *sb) {
 
 static int sb_ensure(strbuf_t *sb, size_t extra) {
     if (sb->oom) return 0;
-    if (sb->len + extra + 1 <= sb->cap) return 1;
+    if (extra > SIZE_MAX - sb->len - 1) {
+        sb->oom = 1;
+        return 0;
+    }
+    size_t needed = sb->len + extra + 1;
+    if (needed <= sb->cap) return 1;
     size_t new_cap = sb->cap;
-    while (new_cap < sb->len + extra + 1) {
+    while (new_cap < needed) {
+        if (new_cap > SIZE_MAX / 2) {
+            new_cap = needed;
+            break;
+        }
         new_cap *= 2;
     }
     char *tmp = realloc(sb->data, new_cap);

@@ -119,15 +119,19 @@ REG_C=$(curl -sf -c "$COL_COOKIES" -X POST "$BASE/api/register" \
     -d '{"name":"Vikram Recyclers","email":"vikram@test.com","phone":"9811122233","password":"Password123","role":"collector","service_area":"North Delhi"}')
 C_CSRF=$(printf '%s' "$REG_C" | json_get "['csrf_token']")
 C_CODE=$(printf '%s' "$REG_C" | json_get "['demo_verify_code']")
+COL_ID=$(printf '%s' "$REG_C" | json_get "['user']['id']")
 
 curl -sf -b "$COL_COOKIES" -X POST "$BASE/api/verify" \
     -H "Content-Type: application/json" -H "X-CSRF-Token: $C_CSRF" \
     -d "{\"code\":\"$C_CODE\"}" >/dev/null
 
-echo "4. Collector topup, accept, arrive, quote"
+echo "4. Collector topup, open-feed redaction, accept, arrive, quote"
 curl -sf -b "$COL_COOKIES" -X POST "$BASE/api/wallet/topup" \
     -H "Content-Type: application/json" -H "X-CSRF-Token: $C_CSRF" \
     -d '{"amount_paise":200000}' >/dev/null
+
+OPEN_ADDR=$(curl -sf -b "$COL_COOKIES" "$BASE/api/pickups?feed=open" | json_get "['pickups'][0]['pickup_address']")
+assert_eq "$OPEN_ADDR" "Hidden until job accepted" "Open feed hides exact street address before accept"
 
 curl -sf -b "$COL_COOKIES" -X POST "$BASE/api/pickups/$PID/accept" \
     -H "Content-Type: application/json" -H "X-CSRF-Token: $C_CSRF" -d '{}' >/dev/null
@@ -205,7 +209,38 @@ curl -sf -b "$ADMIN_COOKIES" -X POST "$BASE/api/admin/rates" \
     -d '{"category":"Cables/Misc","rate_per_kg_paise":7500,"min_payout_paise":3000,"max_payout_paise":250000}' >/dev/null
 echo "PASS: Admin rate update succeeded"
 
-echo "9. Production mode topup block & trusted proxy X-Real-IP"
+HTTP_CTYPE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/api/login" \
+    -H "Content-Type: text/plain" \
+    -d '{"email":"admin@ewaste.local","password":"TestAdmin#99","role":"admin"}')
+assert_eq "$HTTP_CTYPE" "415" "Non-JSON Content-Type rejected (Login CSRF guard)"
+
+HTTP_BIGINT=$(curl -s -o /dev/null -w "%{http_code}" -b "$ADMIN_COOKIES" -X POST "$BASE/api/admin/rates" \
+    -H "Content-Type: application/json" -H "X-CSRF-Token: $A_CSRF" \
+    -d '{"category":"Cables/Misc","rate_per_kg_paise":1e30,"min_payout_paise":3000,"max_payout_paise":250000}')
+assert_eq "$HTTP_BIGINT" "400" "Out-of-range JSON int64 safely rejected"
+
+RESEND_COOKIES="/tmp/ewaste_resend_cookies_$$.txt"
+REG_R=$(curl -sf -c "$RESEND_COOKIES" -X POST "$BASE/api/register" \
+    -H "Content-Type: application/json" \
+    -d '{"name":"Resend Test","email":"resend@test.com","phone":"9876500000","password":"Password123","role":"user"}')
+R_CSRF=$(printf '%s' "$REG_R" | json_get "['csrf_token']")
+for n in 1 2 3; do
+    HTTP_RS=$(curl -s -o /dev/null -w "%{http_code}" -b "$RESEND_COOKIES" -X POST "$BASE/api/verify/resend" \
+        -H "Content-Type: application/json" -H "X-CSRF-Token: $R_CSRF" -d '{}')
+    assert_eq "$HTTP_RS" "200" "OTP resend $n allowed"
+done
+HTTP_RSCAP=$(curl -s -o /dev/null -w "%{http_code}" -b "$RESEND_COOKIES" -X POST "$BASE/api/verify/resend" \
+    -H "Content-Type: application/json" -H "X-CSRF-Token: $R_CSRF" -d '{}')
+assert_eq "$HTTP_RSCAP" "429" "4th OTP resend capped at 429"
+rm -f "$RESEND_COOKIES"
+
+curl -sf -b "$ADMIN_COOKIES" -X POST "$BASE/api/admin/users/$COL_ID/verify" \
+    -H "Content-Type: application/json" -H "X-CSRF-Token: $A_CSRF" \
+    -d '{"verified":false}' >/dev/null
+HTTP_SUSP=$(curl -s -o /dev/null -w "%{http_code}" -b "$COL_COOKIES" "$BASE/api/me")
+assert_eq "$HTTP_SUSP" "401" "Suspending collector revokes active session"
+
+echo "9. Production mode topup block & trusted proxy IP checks"
 kill "$SRV_PID" 2>/dev/null || true
 wait "$SRV_PID" 2>/dev/null || true
 SRV_PID=""
@@ -219,16 +254,20 @@ for _ in $(seq 1 30); do
     sleep 0.1
 done
 
+curl -sf -c "$COL_COOKIES" -X POST "$BASE/api/login" \
+    -H "Content-Type: application/json" \
+    -d '{"email":"vikram@test.com","password":"Password123","role":"collector"}' >/dev/null
+C_CSRF2=$(curl -sf -b "$COL_COOKIES" "$BASE/api/me" | json_get "['csrf_token']")
 HTTP_PRODTOP=$(curl -s -o /dev/null -w "%{http_code}" -b "$COL_COOKIES" -X POST "$BASE/api/wallet/topup" \
-    -H "Content-Type: application/json" -H "X-CSRF-Token: $C_CSRF" \
+    -H "Content-Type: application/json" -H "X-CSRF-Token: $C_CSRF2" \
     -d '{"amount_paise":50000}')
 assert_eq "$HTTP_PRODTOP" "403" "Collector self-topup blocked when EWASTE_PROD=1"
 
 curl -sf -X POST "$BASE/api/login" \
-    -H "Content-Type: application/json" -H "X-Real-IP: 203.0.113.42" \
+    -H "Content-Type: application/json" -H "X-Forwarded-For: 1.2.3.4, 203.0.113.55" \
     -d '{"email":"admin@ewaste.local","password":"TestAdmin#99","role":"admin"}' >/dev/null
 LOG_IP=$(curl -sf -b "$ADMIN_COOKIES" "$BASE/api/admin/audit" | json_get "['audit'][0]['ip']")
-assert_eq "$LOG_IP" "203.0.113.42" "Trusted proxy X-Real-IP recorded in audit log"
+assert_eq "$LOG_IP" "203.0.113.55" "Trusted proxy uses rightmost X-Forwarded-For hop"
 
 rm -f /tmp/ewaste_srv_$$.log
 echo "ALL TESTS PASSED"

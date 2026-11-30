@@ -100,16 +100,27 @@ void handle_admin_verify_user(int fd, db_ctx_t *db, const http_req_t *req, int64
 
     int changed = 0;
     pthread_mutex_lock(&db->lock);
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db->conn, "UPDATE users SET verified = ? WHERE id = ?", -1, &stmt, NULL) == SQLITE_OK) {
-        sqlite3_bind_int(stmt, 1, verified ? 1 : 0);
-        sqlite3_bind_int64(stmt, 2, target_id);
-        if (sqlite3_step(stmt) == SQLITE_DONE) changed = sqlite3_changes(db->conn);
-        sqlite3_finalize(stmt);
-    }
-    if (changed == 1) {
-        db_audit(db, 1, req->user.user_id, "admin_set_verified", "user",
-                 target_id, "", verified ? "verified" : "unverified", req->client_ip);
+    if (sqlite3_exec(db->conn, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK) {
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(db->conn, "UPDATE users SET verified = ? WHERE id = ?", -1, &stmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_int(stmt, 1, verified ? 1 : 0);
+            sqlite3_bind_int64(stmt, 2, target_id);
+            if (sqlite3_step(stmt) == SQLITE_DONE) changed = sqlite3_changes(db->conn);
+            sqlite3_finalize(stmt);
+        }
+        if (changed == 1 && !verified) {
+            sqlite3_stmt *sstmt = NULL;
+            if (sqlite3_prepare_v2(db->conn, "DELETE FROM sessions WHERE user_id = ?", -1, &sstmt, NULL) == SQLITE_OK) {
+                sqlite3_bind_int64(sstmt, 1, target_id);
+                sqlite3_step(sstmt);
+                sqlite3_finalize(sstmt);
+            }
+        }
+        if (changed == 1) {
+            db_audit(db, 1, req->user.user_id, "admin_set_verified", "user",
+                     target_id, "", verified ? "verified" : "unverified", req->client_ip);
+        }
+        sqlite3_exec(db->conn, "COMMIT", NULL, NULL, NULL);
     }
     pthread_mutex_unlock(&db->lock);
 
@@ -178,9 +189,10 @@ void handle_admin_update_rate(int fd, db_ctx_t *db, const http_req_t *req) {
         !json_obj_get_int64(body, "rate_per_kg_paise", &rate) ||
         !json_obj_get_int64(body, "min_payout_paise", &min_p) ||
         !json_obj_get_int64(body, "max_payout_paise", &max_p) ||
-        rate <= 0 || min_p < 0 || max_p < min_p) {
+        rate <= 0 || rate > 100000000 ||
+        min_p < 0 || max_p < min_p || max_p > 100000000) {
         json_free(body);
-        send_error(fd, 400, "Bad Request", "Valid category, rate_per_kg_paise, min_payout_paise, max_payout_paise required");
+        send_error(fd, 400, "Bad Request", "Valid category and rates (up to Rs 10,00,000) required");
         return;
     }
 

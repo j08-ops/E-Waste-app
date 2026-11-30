@@ -57,6 +57,8 @@ static const char *SCHEMA_SQL =
     "  verify_code_hash TEXT NOT NULL DEFAULT '',"
     "  verify_expires_at INTEGER NOT NULL DEFAULT 0,"
     "  verify_attempts INTEGER NOT NULL DEFAULT 0,"
+    "  verify_resend_count INTEGER NOT NULL DEFAULT 0,"
+    "  verify_resend_window INTEGER NOT NULL DEFAULT 0,"
     "  rating REAL NOT NULL DEFAULT 5.0,"
     "  rating_count INTEGER NOT NULL DEFAULT 0,"
     "  created_at INTEGER NOT NULL"
@@ -238,7 +240,11 @@ int db_init_schema(db_ctx_t *db) {
     if (ensure_user_column(db->conn, "verify_expires_at",
                            "ALTER TABLE users ADD COLUMN verify_expires_at INTEGER NOT NULL DEFAULT 0") != 0 ||
         ensure_user_column(db->conn, "verify_attempts",
-                           "ALTER TABLE users ADD COLUMN verify_attempts INTEGER NOT NULL DEFAULT 0") != 0) {
+                           "ALTER TABLE users ADD COLUMN verify_attempts INTEGER NOT NULL DEFAULT 0") != 0 ||
+        ensure_user_column(db->conn, "verify_resend_count",
+                           "ALTER TABLE users ADD COLUMN verify_resend_count INTEGER NOT NULL DEFAULT 0") != 0 ||
+        ensure_user_column(db->conn, "verify_resend_window",
+                           "ALTER TABLE users ADD COLUMN verify_resend_window INTEGER NOT NULL DEFAULT 0") != 0) {
         pthread_mutex_unlock(&db->lock);
         return -1;
     }

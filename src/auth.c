@@ -151,7 +151,7 @@ int auth_lookup_session(db_ctx_t *db, const char *raw_token, auth_user_t *out_us
 }
 
 /* Fixed-window IP rate limiter */
-#define RL_BUCKETS 256
+#define RL_BUCKETS 2048
 
 typedef struct {
     char    ip[64];
@@ -176,6 +176,7 @@ int rate_limiter_allow(const char *ip, int is_auth_endpoint) {
     pthread_mutex_lock(&rl_lock);
 
     rl_entry_t *slot = NULL;
+    rl_entry_t *expired = NULL;
     rl_entry_t *oldest = &rl_table[0];
 
     for (size_t i = 0; i < RL_BUCKETS; i++) {
@@ -187,11 +188,14 @@ int rate_limiter_allow(const char *ip, int is_auth_endpoint) {
             slot = &rl_table[i];
             break;
         }
+        if (!expired && now - rl_table[i].window_start >= 60) {
+            expired = &rl_table[i];
+        }
         if (rl_table[i].window_start < oldest->window_start) {
             oldest = &rl_table[i];
         }
     }
-    if (!slot) slot = oldest;
+    if (!slot) slot = expired ? expired : oldest;
 
     if (strcmp(slot->ip, ip) != 0 || now - slot->window_start >= 60) {
         safe_strncpy(slot->ip, ip, sizeof(slot->ip));

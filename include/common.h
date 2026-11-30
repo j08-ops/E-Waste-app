@@ -17,6 +17,7 @@
 #define SESSION_TTL_SEC           86400
 #define VERIFY_CODE_TTL_SEC       900
 #define VERIFY_MAX_ATTEMPTS       5
+#define VERIFY_MAX_RESENDS        3
 
 /* Service area bounds (India bounding box) */
 #define GEO_MIN_LAT 6.0

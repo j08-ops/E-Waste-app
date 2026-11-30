@@ -385,30 +385,66 @@ void handle_verify_resend(int fd, db_ctx_t *db, const http_req_t *req) {
         return;
     }
 
-    int64_t exp_at = now_epoch() + VERIFY_CODE_TTL_SEC;
+    int64_t now = now_epoch();
+    int64_t exp_at = now + VERIFY_CODE_TTL_SEC;
     int updated = 0;
+    int rate_capped = 0;
 
     pthread_mutex_lock(&db->lock);
-    sqlite3_stmt *stmt = NULL;
+    int cur_count = 0;
+    int64_t win_start = 0;
+    int found = 0;
+    sqlite3_stmt *qstmt = NULL;
     if (sqlite3_prepare_v2(
             db->conn,
-            "UPDATE users SET verify_code_hash = ?, verify_expires_at = ?, verify_attempts = 0 "
-            "WHERE id = ? AND verified = 0",
-            -1, &stmt, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(stmt, 1, verify_hash, -1, SQLITE_STATIC);
-        sqlite3_bind_int64(stmt, 2, exp_at);
-        sqlite3_bind_int64(stmt, 3, req->user.user_id);
-        if (sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db->conn) == 1) {
-            updated = 1;
+            "SELECT verify_resend_count, verify_resend_window FROM users WHERE id = ? AND verified = 0",
+            -1, &qstmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(qstmt, 1, req->user.user_id);
+        if (sqlite3_step(qstmt) == SQLITE_ROW) {
+            cur_count = sqlite3_column_int(qstmt, 0);
+            win_start = sqlite3_column_int64(qstmt, 1);
+            found = 1;
         }
-        sqlite3_finalize(stmt);
+        sqlite3_finalize(qstmt);
     }
-    if (updated) {
-        db_audit(db, 1, req->user.user_id, "verify_resend", "user",
-                 req->user.user_id, "", "", req->client_ip);
+
+    if (found) {
+        if (win_start == 0 || now - win_start >= VERIFY_CODE_TTL_SEC) {
+            win_start = now;
+            cur_count = 0;
+        }
+        if (cur_count >= VERIFY_MAX_RESENDS) {
+            rate_capped = 1;
+        } else {
+            sqlite3_stmt *stmt = NULL;
+            if (sqlite3_prepare_v2(
+                    db->conn,
+                    "UPDATE users SET verify_code_hash = ?, verify_expires_at = ?, verify_attempts = 0, "
+                    "verify_resend_count = ?, verify_resend_window = ? "
+                    "WHERE id = ? AND verified = 0",
+                    -1, &stmt, NULL) == SQLITE_OK) {
+                sqlite3_bind_text(stmt, 1, verify_hash, -1, SQLITE_STATIC);
+                sqlite3_bind_int64(stmt, 2, exp_at);
+                sqlite3_bind_int(stmt, 3, cur_count + 1);
+                sqlite3_bind_int64(stmt, 4, win_start);
+                sqlite3_bind_int64(stmt, 5, req->user.user_id);
+                if (sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db->conn) == 1) {
+                    updated = 1;
+                }
+                sqlite3_finalize(stmt);
+            }
+            if (updated) {
+                db_audit(db, 1, req->user.user_id, "verify_resend", "user",
+                         req->user.user_id, "", "", req->client_ip);
+            }
+        }
     }
     pthread_mutex_unlock(&db->lock);
 
+    if (rate_capped) {
+        send_error(fd, 429, "Too Many Requests", "Too many verification code requests. Try again in 15 minutes.");
+        return;
+    }
     if (!updated) {
         send_error(fd, 409, "Conflict", "Could not issue new verification code");
         return;
@@ -571,6 +607,8 @@ void handle_change_password(int fd, db_ctx_t *db, const http_req_t *req) {
     pthread_mutex_unlock(&db->lock);
 
     if (!found || !auth_verify_password(cur_pw, old_salt, old_hash)) {
+        db_audit(db, 0, req->user.user_id, "change_password_failed", "user",
+                 req->user.user_id, "", "", req->client_ip);
         json_free(body);
         send_error(fd, 401, "Unauthorized", "Current password is incorrect");
         return;
